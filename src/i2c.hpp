@@ -1,19 +1,19 @@
 /**
  * @file    i2c.hpp
- * @brief   I2C master driver for STM32 (G0/F7 — I2C v2 IP; F4 — I2C v1 IP).
+ * @brief   I2C master for STM32 (F4 I2C v1; F7/G0/G4/L0 I2C v2).
  *
  * One transfer engine serves every mode: blocking calls run it by polling,
  * _IRQ calls run it from the I2C interrupt, DMA calls let the DMA move the
  * data while the I2C interrupt handles addressing, reloads and the STOP.
  *
  * - 7-bit addresses, passed unshifted (0x50, not 0xA0).
- * - Any length up to 65535 bytes (the 255-byte NBYTES limit is handled
- *   internally with RELOAD).
+ * - Transfers up to 65535 bytes. I2C v2 uses RELOAD to split long transfers.
+ *   L0 reads are limited to 255 bytes in all modes due to the RX RELOAD erratum.
  * - Register access (WriteReg / ReadReg) with 8- or 16-bit register address;
  *   ReadReg uses a repeated START between the register write and the read.
  * - Interrupt sources are off until a non-blocking transfer is started;
- *   SetUp registers the driver in IRQ_Registry (EV and ER on F4/F7, one line
- *   on G0 — shared between I2C2 and I2C3 on G0B0/G0B1/G0C1).
+ *   SetUp registers the driver in IRQ_Registry (EV and ER on F4/F7/G4,
+ *   combined vectors on L0 and G0; I2C2/I2C3 share a line on some G0).
  * - I2C and each DMA direction have separate registered handlers. DMA TC
  *   confirms the buffer transfer; I2C STOP (F4 TX: BTF then STOP command)
  *   confirms the bus phase. No handler waits for hardware.
@@ -30,8 +30,9 @@
  * ============================================================================
  * @code
  *   constexpr ClockSystem::Config clocks{}; // Default HSI, bus dividers /1.
+ *   // File scope (on G4 use I2C1 PB8/PB9):
+ *   constinit I2C i2c(I2C::_1::instance, I2C::_1::SCL::PB6, I2C::_1::SDA::PB7);
  *   // In main, after successful System::Init() and ClockSystem::Init<clocks>():
- *   constinit I2C i2c(I2C::_1::instance, I2C::_1::SCL::PB8, I2C::_1::SDA::PB9);
  *   i2c.SetUp<clocks, I2C::SPEED::FAST>();                // Bus=400 kHz.
  *
  *   uint8_t id;
@@ -56,7 +57,7 @@
  *       volatile ERR last_error = ERR::None;
  *   };
  *   // G0: the driver chooses the I2C1 TX/RX request sources itself.
- *   SensorBus bus(I2C1, I2C::_1::SCL::PB8, I2C::_1::SDA::PB9,
+ *   constinit SensorBus bus(I2C::_1::instance, I2C::_1::SCL::PB8, I2C::_1::SDA::PB9,
  *                 DMA1_Channel1_BASE, DMA1_Channel2_BASE);
  *   // F4/F7: pass named routes instead of the physical G0 channels:
  *   // I2C::_1::DMA::TX_DMA1_Stream6,
@@ -76,7 +77,7 @@
 #include "gpio.hpp"
 #include "dma.hpp"
 #include "irq_registry.hpp"
-#if defined(STM32G0) || defined(STM32F7)
+#if !defined(STM32F4)
 #include "tools/i2c_timing_utility.hpp"
 #endif
 
@@ -97,7 +98,7 @@
 class I2C : public IIRQHandler
 {
 public:
-	/** @brief SCL frequency. FAST_PLUS also enables the Fm+ drive (G0/F7). */
+	/** @brief Nominal SCL frequency. FAST_PLUS enables the available Fm+ drive. */
 	enum class SPEED : uint32_t {
 		STANDARD  = 100000,
 		FAST      = 400000,
@@ -124,25 +125,41 @@ public:
 	// -----------------------------------------------------------------------
 	// Pin tables: I2C::_N::SCL::<PXn>, I2C::_N::SDA::<PXn>
 	// -----------------------------------------------------------------------
-	/** Fixed device metadata from i2c_defs.hpp; no runtime lookup. */
+	/** Fixed device metadata, selected at compile time. */
 	struct Instance {
 		uintptr_t periph;
 		uintptr_t clk_reg;
 		uint32_t            clk_bit;
 		uintptr_t rst_reg;
 		uint32_t            rst_bit;
+#if !defined(STM32F4)
 		uintptr_t ksel_reg;   ///< Kernel clock selector (0: none)
-		uint32_t            ksel_mask;  ///< Cleared -> PCLK
+		uint32_t ksel_mask;   ///< Cleared -> PCLK
+#endif
 		IRQn_Type           irq_ev;
-		IRQn_Type           irq_er;     ///< Same as irq_ev on G0
-		uint32_t            fmp_bit;    ///< SYSCFG Fm+ enable (0: none)
-#if defined(STM32G0)
-		uint32_t dma_tx_request, dma_rx_request;
+		IRQn_Type           irq_er;     ///< Same as irq_ev on combined vectors
+#if !defined(STM32F4)
+		uint32_t fmp_bit;      ///< SYSCFG Fm+ enable (0: unsupported)
+#endif
+#if defined(STM32G0) || defined(STM32G4)
+		uint8_t dma_tx_request, dma_rx_request;
 #endif
 	};
-#include "i2c_defs.hpp"
+#if defined(STM32F4)
+#include "hardware/i2c/f4.hpp"
+#elif defined(STM32F7)
+#include "hardware/i2c/f7.hpp"
+#elif defined(STM32G0)
+#include "hardware/i2c/g0.hpp"
+#elif defined(STM32G4)
+#include "hardware/i2c/g4.hpp"
+#elif defined(STM32L0)
+#include "hardware/i2c/l0.hpp"
+#else
+#error "I2C supports STM32F4, STM32F7, STM32G0, STM32G4 and STM32L0 only"
+#endif
 
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 	using DMAReq = uintptr_t;
 #else
 	using DMAReq = DMA_Sx::DMAReq;
@@ -150,17 +167,21 @@ public:
 
 	/**
 	 * @brief Fix peripheral, pins and optional TX/RX DMA at construction.
-	 * F4/F7: named DMAReq includes stream, channel selection, owner and direction.
-	 * G0: pass physical DMA channels; request sources follow I2Cx and direction.
+	 * F4/F7/L0: named DMAReq includes resource, selector, owner and direction.
+	 * G0/G4: pass physical DMA channels; requests follow I2Cx and direction.
 	 * Use constinit: wrong pin/route ownership or shared DMA is a compilation error.
 	 * Empty DMA selections keep blocking and IRQ methods available.
 	 * cache_policy defaults to Cacheable (any buffer), shared by TX/RX.
 	 * NonCacheable skips cache calls; caller guarantees DTCM/non-cacheable MPU RAM.
 	 */
 	constexpr explicit I2C(const Instance& instance, PIN scl, PIN sda, DMAReq dma_tx = {}, DMAReq dma_rx = {},
-		System::CachePolicy cache_policy = System::CachePolicy::Cacheable)
-		: _instance(instance), _cache_policy(cache_policy), _scl(scl), _sda(sda),
-#if defined(STM32G0)
+		[[maybe_unused]] System::CachePolicy cache_policy = System::CachePolicy::Cacheable)
+		: _instance(instance),
+#if defined(STM32F7)
+		  _cache_policy(cache_policy),
+#endif
+		  _scl(scl), _sda(sda),
+#if defined(STM32G0) || defined(STM32G4)
 		  _dma_tx(dma_tx, instance.dma_tx_request), _dma_rx(dma_rx, instance.dma_rx_request),
 #else
 		  _dma_tx(dma_tx), _dma_rx(dma_rx),
@@ -198,7 +219,8 @@ public:
 	 *         APB1 frequency comes from RCC's compiler-only calculation.
 	 * @tparam speed Nominal bus speed. Timing calculation and validation are
 	 *         compile-time, including F4 CCR/TRISE. Invalid timing is a compile error.
-	 *         F7/G0 retain the ST calculator's rise/fall/filter assumptions.
+	 *         I2C v2 uses the ST calculator's rise/fall/filter assumptions.
+	 *         For FAST_PLUS check the selected SCL/SDA pins and bus electrical limits.
 	 * @return InitError on repeated setup, APB1 mismatch,
 	 *         a busy DMA resource or failed IRQ registration; acquisition is rolled back.
 	 * @pre System and ClockSystem::Init<clocks>() succeeded; main only.
@@ -219,10 +241,12 @@ public:
 			"I2C F4: PCLK outside supported range");
 		static_assert(speed != SPEED::FAST || pclk_hz >= 4000000u,
 			"I2C F4: Fast mode requires PCLK >= 4 MHz");
+#elif defined(STM32L0) && !defined(SYSCFG_CFGR2_I2C1_FMP)
+		static_assert(speed != SPEED::FAST_PLUS, "I2C: Fast-mode Plus is unavailable on this MCU");
 #endif
 		static constexpr uint32_t timing = CalculateTiming(pclk_hz, speed);
 		static_assert(timing != 0, "I2C: no valid timing for this PCLK and speed");
-		return Apply(timing, speed, pclk_hz);
+		return Apply(timing, speed == SPEED::FAST_PLUS, pclk_hz);
 	}
 
 	// -----------------------------------------------------------------------
@@ -330,12 +354,12 @@ private:
 #endif
 	}
 	/// Main-only application of compiler-produced timing, ownership and IRQ setup.
-	SysInitStatus Apply(uint32_t timing, SPEED speed, uint32_t expected_pclk);
+	SysInitStatus Apply(uint32_t timing, bool fast_plus, uint32_t expected_pclk);
 
 	enum class Mode : uint8_t { Poll, Irq, Dma };
 
 	/**
-	 * @brief Transfer state machine. Each state waits for one event; G0/F7
+	 * @brief Transfer state machine. Each state waits for one event; I2C v2
 	 *        skip Start/Addr/RxTail (START, address and the byte count are
 	 *        one CR2 write there), F4 skips Stop (no STOPF in master mode).
 	 */
@@ -345,11 +369,11 @@ private:
 		Start,      ///< F4: SB -> address
 		Addr,       ///< F4: ADDR -> ACK/POS for the length, ADDR cleared
 		TxReg,      ///< TXE/TXIS -> register byte
-		Restart,    ///< Register sent (F4: BTF, G0/F7: TC) -> repeated START, read
-		TxData,     ///< TXE/TXIS -> data byte (or DMA); end: F4 BTF, G0/F7 STOPF
+		Restart,    ///< Register sent (F4: BTF, v2: TC) -> repeated START, read
+		TxData,     ///< TXE/TXIS -> data byte (or DMA); end: F4 BTF, v2 STOPF
 		RxData,     ///< RXNE -> data byte (or DMA)
 		RxTail,     ///< F4: last 1-3 bytes, ACK/STOP timing on BTF/RXNE
-		Stop,       ///< G0/F7: waiting for STOPF only (IsReady, after NACK)
+		Stop,       ///< I2C v2: waiting for STOPF only (IsReady, after NACK)
 	};
 
 	/** @brief Checks, fills the transfer state and generates the START. */
@@ -358,10 +382,13 @@ private:
 	/** @brief Begin() in Poll mode, then runs Process() until done or @p timeout. */
 	SysStatus Run(uint8_t addr, uint16_t reg, uint8_t reg_len,
 				  uint8_t* buf, uint16_t len, bool read, uint32_t timeout);
-	/** @brief G0/F7: CR2 = @p cr2 + next chunk of at most 255 bytes, RELOAD or AUTOEND. */
+#if !defined(STM32F4)
+	/** @brief I2C v2: CR2 = @p cr2 + next chunk of at most 255 bytes, RELOAD or AUTOEND. */
 	void LoadNBytes(uint32_t cr2);
+	void SetFastModePlus(bool enable);
+#endif
 	/** @brief One step of the state machine; shared by polling and the interrupt. */
-	void Process(uint32_t status);
+	void Process(uint32_t status, State state);
 	inline uint32_t StatusReg() const {
 #if defined(STM32F4)
 		return I2Cx->SR1;
@@ -378,30 +405,33 @@ private:
 	SysInitStatus SetUpDMA();
 
 	void HandleIRQ() override final;
-	void HandleDmaTxIRQ();
-	void HandleDmaRxIRQ();
+	void HandleDmaIRQ(DMA_Sx& dma, bool read);
 
 	class DmaTxIRQ final : public IIRQHandler {
 	public:
 		constexpr explicit DmaTxIRQ(I2C& i2c) : _i2c(i2c) {}
-		void HandleIRQ() override { _i2c.HandleDmaTxIRQ(); }
+		void HandleIRQ() override { _i2c.HandleDmaIRQ(_i2c._dma_tx, false); }
 	private:
 		I2C& _i2c;
 	};
 	class DmaRxIRQ final : public IIRQHandler {
 	public:
 		constexpr explicit DmaRxIRQ(I2C& i2c) : _i2c(i2c) {}
-		void HandleIRQ() override { _i2c.HandleDmaRxIRQ(); }
+		void HandleIRQ() override { _i2c.HandleDmaIRQ(_i2c._dma_rx, true); }
 	private:
 		I2C& _i2c;
 	};
 
 	const Instance& _instance;
+#if defined(STM32F7)
 	const System::CachePolicy _cache_policy; ///< Fixed policy shared by TX and RX.
+#endif
 	I2C_TypeDef* I2Cx = nullptr; ///< Register cache and setup state.
 	PIN               _scl;
 	PIN               _sda;
-	uint32_t _timing = 0;   ///< G0/F7: TIMINGR; F4: CCR | TRISE << 16 | FREQ << 24
+#if defined(STM32F4)
+	uint32_t _timing = 0;   ///< CCR | TRISE << 16 | FREQ << 24, restored after SWRST
+#endif
 
 	DMA_Sx _dma_tx;
 	DMA_Sx _dma_rx;
@@ -416,7 +446,9 @@ private:
 	uint8_t* _buf     = nullptr;
 	uint16_t _len     = 0;
 	uint16_t _idx     = 0;
-	uint32_t _left    = 0;      ///< G0/F7: bytes not yet given to NBYTES
+#if !defined(STM32F4)
+	uint32_t _left    = 0;      ///< Bytes not yet given to NBYTES
+#endif
 	bool     _read    = false;
 	Mode     _mode    = Mode::Poll;
 

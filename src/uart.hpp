@@ -181,6 +181,11 @@ private:
 	static constexpr uint32_t CR3_RX_IRQ = USART_CR3_EIE;
 #endif
 
+	static uint32_t UsartBaudRegister(uint32_t clock, uint32_t baud);
+#if defined(LPUART1_BASE) || defined(LPUART2_BASE)
+	static uint32_t LpuartBaudRegister(uint32_t clock, uint32_t baud);
+#endif
+
 public:
 	/// Eight payload bits. Parity occupies the ninth hardware word bit.
 	enum class FrameFormat : uint8_t { N8_1, E8_1, O8_1, N8_2 };
@@ -200,8 +205,8 @@ public:
 #if !defined(STM32F4)
 		uint8_t clock_select_pos = clock_select ? __builtin_ctz(clock_select) : 0U;
 #endif
-#if !defined(STM32F4) && !defined(STM32F7)
-		bool low_power = false; ///< Selects the LPUART BRR calculation.
+#if defined(LPUART1_BASE) || defined(LPUART2_BASE)
+		uint32_t (*baud_register)(uint32_t clock, uint32_t baud) = UsartBaudRegister;
 #endif
 	};
 
@@ -500,7 +505,32 @@ public:
 	 */
 	/// format is selected once during setup; all formats keep eight payload bits.
 	SysInitStatus SetUp(FIFO fifo = FIFO::NO, FIFO_TH fifo_th_tx = FIFO_TH::NO,
-		FIFO_TH fifo_th_rx = FIFO_TH::NO, FrameFormat format = FrameFormat::N8_1);
+		FIFO_TH fifo_th_rx = FIFO_TH::NO, FrameFormat format = FrameFormat::N8_1)
+	{
+		if (format != FrameFormat::N8_1 && format != FrameFormat::E8_1
+			&& format != FrameFormat::O8_1 && format != FrameFormat::N8_2)
+			return SysInitStatus::InitError;
+#if defined(USART_CR1_FIFOEN)
+		if ((fifo != FIFO::NO && fifo != FIFO::EN)
+			|| static_cast<uint32_t>(fifo_th_tx) > static_cast<uint32_t>(FIFO_TH::all)
+			|| static_cast<uint32_t>(fifo_th_rx) > static_cast<uint32_t>(FIFO_TH::all)
+			|| (fifo == FIFO::NO && (fifo_th_tx != FIFO_TH::NO || fifo_th_rx != FIFO_TH::NO)))
+			return SysInitStatus::InitError;
+#endif
+		uint32_t cr1 = static_cast<uint32_t>(fifo);
+		if (format == FrameFormat::E8_1 || format == FrameFormat::O8_1) {
+#if defined(USART_CR1_M0)
+			cr1 |= USART_CR1_M0 | USART_CR1_PCE;
+#else
+			cr1 |= USART_CR1_M | USART_CR1_PCE;
+#endif
+			if (format == FrameFormat::O8_1) cr1 |= USART_CR1_PS;
+		}
+		const uint32_t cr2 = format == FrameFormat::N8_2 ? USART_CR2_STOP_1 : 0U;
+		const uint32_t cr3 = (static_cast<uint32_t>(fifo_th_tx) << FIFO_TH_TX_Pos)
+			| (static_cast<uint32_t>(fifo_th_rx) << FIFO_TH_RX_Pos);
+		return ApplySettings(cr1, cr2, cr3);
+	}
 
 	/**
 	 * @brief Enable/disable one UART interrupt source without changing the registry.
@@ -820,6 +850,7 @@ private:
 	static const Instance& FindInstance(USART_TypeDef* usart);
 	uint32_t KernelClock(const Instance& info) const;
 	uint32_t BaudRegister(uint32_t baud) const;
+	SysInitStatus ApplySettings(uint32_t cr1, uint32_t cr2, uint32_t cr3);
 
 	/**
 	 * @brief Asynchronous transfer descriptor, initialized before enabling a source.
@@ -848,6 +879,8 @@ private:
 		| static_cast<uint32_t>(DMA_Sx::IRQ::DME)
 #endif
 		;
+	static constexpr uint32_t DMA_TRANSFER_IRQ_MASK = DMA_ERROR_IRQ_MASK
+		| static_cast<uint32_t>(DMA_Sx::IRQ::TC);
 
 	// RE remains enabled between packets: discard stale input before a new receive.
 	inline void ClearRxFlags() {
@@ -871,7 +904,9 @@ private:
 	}
 	bool FinishRx(uint32_t errors); // Publish once, after hardware/buffer cleanup.
 	bool FinishRxIRQ();            // Stopped IRQ reception: acknowledge/drain tail.
-	bool FinishRxDMA();            // Confirmed DMA stop: count/cache/tail handover.
+	// The UART IRQ requests the stop; channels finish here, streams finish on DMA TC.
+	void StopRxDMA(uint32_t cr1, uint32_t cr3, uint32_t errors);
+	bool FinishRxDMA(bool idle, uint32_t errors); // Count/cache/tail after stopping DMA.
 #if defined(USART_CR1_FIFOEN)
 	static constexpr uint32_t FIFO_CAPACITY = 8U;
 #endif
@@ -883,8 +918,10 @@ private:
 		return 1U;
 #endif
 	}
+#if defined(STM32F4) || defined(STM32F7)
 	volatile bool _rx_dma_idle = false; ///< IDLE/error requested a stop; DMA IRQ finishes RX.
 	volatile uint32_t _rx_errors = 0; ///< UART errors retained until DMA has stopped.
+#endif
 
 	// Separate registry objects keep the existing IIRQHandler registry unchanged.
 	// Each adapter forwards directly to one DMA direction; no source selection.

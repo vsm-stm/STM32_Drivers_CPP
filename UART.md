@@ -60,7 +60,7 @@ Use one driver object per hardware instance.
 **`SetUp()`** applies:
 
 - the clock source chosen in the constructor (default PCLK);
-- oversampling ×16;
+- oversampling ×16 for USART/UART;
 - frame format 8N1 (default), 8E1, 8O1 or 8N2;
 - PRESC = /1 where the peripheral has this register.
 
@@ -70,7 +70,9 @@ Use one driver object per hardware instance.
 BRR = (kernel_clock + baud/2) / baud,   16 ≤ BRR ≤ 65535,   baud ≤ kernel_clock / 16
 ```
 
-Zero or unrepresentable baud → `InitError`. There is no artificial 9600 minimum.
+LPUART uses `BRR = (256 * kernel_clock + baud/2) / baud` with `0x300 ≤ BRR ≤ 0xFFFFF` and `baud ≤ kernel_clock / 3`. Zero or unrepresentable baud returns `InitError`.
+
+The selected `Instance` binds its BRR calculation. With section garbage collection, direct references to ordinary USART instances let the linker discard the LPUART calculator when the application uses no LPUART. The legacy pointer constructor can retain it through the runtime instance lookup. Constant frame and FIFO arguments let the compiler prepare the control-register values at the call site.
 
 **Pins:** use `USART::_N::TX/RX`. `PIN{}` leaves that direction unused. The tables follow what the CMSIS device header declares:
 
@@ -156,10 +158,10 @@ Start validates direction status, buffer/length once, and the required DMA
 selection for DMA methods. `NotInit`/`Busy` are returned directly from the status;
 there is no second register-pointer or TE/RE check. The caller selects a direction
 configured by the constructor pins and preserves that hardware configuration.
-DMA starts use the existing low-level `PrepareTransfer()` instead of separate
-checked address/count setters. TE/DME sources are restored in the same control
-update for retry after errors; start never changes or checks NVIC. UART sources
-are enabled together with one update per control register.
+`SetUp()` registers the selected DMA channels and enables their NVIC vectors.
+`PrepareTransfer()` programs the buffer and enables TC/TE and, on F4/F7, DME
+in one control-register update at the start of each transfer. NVIC is managed
+during setup. UART sources are enabled together with one update per control register.
 
 **What TX "OK" means:**
 
@@ -192,7 +194,7 @@ Notes:
 - With DMA RX on F4/F7, `OnIdle()` runs in the **DMA RX** interrupt (after the stop); with IRQ reception it runs in the USART interrupt.
 - The USART handler and its DMA handlers must not preempt each other for the same object.
 
-**End of packet on IDLE on G0/G4/L0.** IDLE disables DMAR, requests the DMA stop without waiting and completes the packet in the USART interrupt; a full buffer completes in the DMA RX interrupt. The driver drains a pending byte or the FIFO tail where available.
+**End of packet on IDLE on G0/G4/L0.** IDLE disables DMAR, requests the DMA stop and completes the packet in the USART interrupt. A full buffer completes in the DMA RX interrupt. After the stop request, the driver reads the current status to catch a pending byte or FIFO tail.
 
 > **Condition for G0/G4/L0.** the last DMA request must already be serviced when IDLE stops the transfer. Aborting an active DMA transfer can leave CNDTR inaccurate; such a packet is discarded without reading its DMA length. Arbitrary abort with recovery of partial data is not supported. No `Process()` call or completion timer is used.
 
@@ -329,55 +331,146 @@ No `Register`/`Unregister`, `SetUp()` or `DeInit()` from callbacks.
 
 Additional complete scenarios below are independent configurations. Call setup functions from main after System/RCC initialization, unless the example explicitly configures RCC. Do not run examples that own the same peripheral simultaneously.
 
+- [Blocking byte echo](#blocking-byte-echo)
+- [DMA packet reception on F4/F7, G0/G4 and L0](#dma-packet-reception-on-f4f7-g0g4-and-l0)
+- [DMA transmission without RX](#dma-transmission-without-rx)
+- [LPUART with DMA on G0, G4 and L0](#lpuart-with-dma-on-g0-g4-and-l0)
 - [Adding application work through inheritance](#adding-application-work-through-inheritance)
-- [Consuming a packet, changing baud and polling](#consuming-a-packet-changing-baud-and-polling)
+- [IRQ packet reception with parity](#irq-packet-reception-with-parity)
+- [RS-485 with a GPIO-controlled DE pin](#rs-485-with-a-gpio-controlled-de-pin)
 
-**Minimal blocking/IRQ port:**
+### Blocking byte echo
+
+This example uses USART2 on PA2/PA3. Call `Setup()` once from main, then call
+`EchoByte()` in the main loop. Send one byte from the peer and wait for its echo
+before sending the next one. `Timeout` means the call's 100 ms wait budget expired.
 
 ```cpp
 #include "uart.hpp"
-using U = USART::_3;
+using U = USART::_2;
 
-constinit USART port(U::instance, 115200, U::TX::PD8, U::RX::PD9);
+constinit USART port(U::instance, 115200, U::TX::PA2, U::RX::PA3);
 
-// In main, after System/RCC initialization:
-if (port.SetUp() != SysInitStatus::InitOK)
-    System::DebugTrap("UART setup");
-```
+void Setup() {
+    if (port.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("USART setup");
+}
 
-**DMA packet reception (G0):**
-
-```cpp
-// G0: physical channels are chosen explicitly; the DMA objects belong to the UART.
-constinit USART uart(USART::_1::instance, 115200, USART::_1::TX::PB6, USART::_1::RX::PB7,
-                     DMA1_Channel4_BASE, DMA1_Channel5_BASE);
-alignas(32) static uint8_t packet[128];
-
-if (uart.SetUp() == SysInitStatus::InitOK)
-    uart.Receive_DMA(packet, sizeof(packet));
-
-// Main loop:
-if (uart.GetDataReceivedFlag()) {
-    uint32_t count = uart.GetDataReceivedCount();
-    // Process packet[0..count) before re-arming.
-    uart.ClearDataReceivedFlag();
-    uart.Receive_DMA(packet, sizeof(packet));
+SysStatus EchoByte() {
+    uint8_t byte = 0;
+    const auto status = port.Receive(&byte, 1, 100);
+    return status == SysStatus::OK ? port.Send(&byte, 1, 100) : status;
 }
 ```
 
-On F4/F7 pass `USART::_1::DMA::TX_DMA2_Stream7` and `USART::_1::DMA::RX_DMA2_Stream5` in the two DMA positions instead.
+### DMA packet reception on F4/F7, G0/G4 and L0
 
-**Migration note:** code that relied on `GetDataReceivedCount()` clearing the flag must now call `ClearDataReceivedFlag()` explicitly. Modbus uses the same request descriptions; its framing rules are in [Modbus.md](Modbus.md).
+Copy one of these USART2 declarations and the common receive code below into
+the same source file. PA3 is RX in all three examples. The TX pin and TX DMA
+are omitted because this is an RX-only port.
 
-Check every returned status.
+**F4/F7.** Select the named DMA stream for USART2 RX.
 
----
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+constinit USART uart(U::instance, 115200, PIN{}, U::RX::PA3,
+                     {}, U::DMA::RX_DMA1_Stream5);
+```
+
+**G0/G4.** Select a free physical DMA channel. The driver sets its DMAMUX
+request to USART2 RX.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+constinit USART uart(U::instance, 115200, PIN{}, U::RX::PA3,
+                     {}, DMA1_Channel5_BASE);
+```
+
+**L0.** Select the named DMA channel for USART2 RX, which includes its CSELR
+selection. This route is available on L010 and L072.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+constinit USART uart(U::instance, 115200, PIN{}, U::RX::PA3,
+                     {}, U::DMA::RX_DMA1_Channel5);
+```
+
+Call `SetupRx()` once and `PollRx()` from the main loop. RX completes on IDLE
+or when 128 bytes have been received. Implement `HandlePacket()` in the
+application and consume the buffer within that call. The buffer owns whole
+32-byte cache lines for F7 and must be placed in DMA-accessible RAM. Leave
+enough time between packets to process the previous one and re-arm reception.
+
+```cpp
+alignas(32) static uint8_t packet[128];
+void HandlePacket(const uint8_t* data, uint32_t count);
+
+void ArmRx() {
+    if (uart.Receive_DMA(packet, sizeof packet) != SysStatus::OK)
+        System::DebugTrap("USART RX start");
+}
+
+void SetupRx() {
+    if (uart.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("USART setup");
+    ArmRx();
+}
+
+void PollRx() {
+    if (uart.GetDataReceivedFlag()) {
+        HandlePacket(packet, uart.GetDataReceivedCount());
+        uart.ClearDataReceivedFlag();
+        ArmRx();
+    } else if (uart.GetRxStatus() == SysStatus::Error) {
+        // The failed packet was discarded. Arm a fresh receive.
+        ArmRx();
+    }
+}
+```
+
+### DMA transmission without RX
+
+This USART2 sends a four-byte status message. Call `SetupTx()` once, then
+`SendStatus()` when a message is due. `SendStatus()` returns `OK` when DMA has
+started. Check `uart.GetTxStatus()` for completion or an asynchronous error.
+Keep the source buffer intact until TX completes. On F7 the aligned buffer
+occupies its own cache line in DMA-accessible RAM.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+
+#if defined(STM32G0) || defined(STM32G4)
+constexpr auto tx_dma = DMA1_Channel4_BASE;
+#elif defined(STM32L0)
+constexpr auto tx_dma = U::DMA::TX_DMA1_Channel4;
+#else  // STM32F4 / STM32F7
+constexpr auto tx_dma = U::DMA::TX_DMA1_Stream6;
+#endif
+constinit USART uart(U::instance, 115200, U::TX::PA2, PIN{}, tx_dma);
+alignas(32) static uint8_t message[32] = {'O', 'K', '\r', '\n'};
+
+void SetupTx() {
+    if (uart.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("USART setup");
+}
+
+SysStatus SendStatus() {
+    return uart.Send_DMA(message, 4);
+}
+```
 
 ### LPUART with DMA on G0, G4 and L0
 
-These examples use LSE at 9600 baud. Start LSE before calling `SetUp()`.
+These examples use LSE at 9600 baud. Start LSE before calling `SetUp()`. Use
+the same packet receive code as above with the object named `link` in place
+of `uart`.
 
 ```cpp
+#include "uart.hpp"
 #if defined(STM32G0B1xx)
 using U = USART::_LP2;
 constinit USART link(U::instance, 9600, U::TX::PB6, U::RX::PB7,
@@ -396,7 +489,7 @@ constinit USART link(U::instance, 9600, U::TX::PC4, U::RX::PC5,
 
 ### Adding application work through inheritance
 
-Override callbacks, not HandleIRQ(): the dispatch method is final. OnRxByte/OnTxEmpty need their base implementation to retain standard byte processing; OnIdle/OnTC/OnDma*Complete/OnError are notifications and need no base call. Byte callbacks do not run once per DMA byte. Call Setup from main after System/RCC, BeginReceive for a packet, and StartTransmit only when the previous physical transmission has ended. TC is armed after a successful start so an old idle TC cannot be mistaken for the new transfer. Process the received buffer in main before rearming it; inspect GetRxStatus() on errors. The callback counters have one IRQ writer; serialize any main-side resets.
+Override callbacks, not HandleIRQ(): the dispatch method is final. OnRxByte/OnTxEmpty need their base implementation to retain standard byte processing; OnIdle/OnTC/OnDma*Complete/OnError are notifications and need no base call. Byte callbacks do not run once per DMA byte. Call Setup from main after System/RCC, BeginReceive for a packet, and StartTransmit only when the previous physical transmission has ended. Enable TC after the last byte has been handed to the peripheral. Process the received buffer in main before rearming it; inspect GetRxStatus() on errors. The callback counters have one IRQ writer; serialize any main-side resets.
 
 ```cpp
 #include "uart.hpp"
@@ -415,23 +508,30 @@ protected:
     void OnTxEmpty() override {
         USART::OnTxEmpty();
         tx_irq_count = tx_irq_count + 1;
+        if (GetTxStatus() == SysStatus::OK) IRQ_en(IRQ::TC, ENABLE);
     }
     void OnIdle() override { idle_count = idle_count + 1; }
     void OnDmaRxComplete() override { dma_rx_count = dma_rx_count + 1; }
-    void OnDmaTxComplete() override { dma_tx_count = dma_tx_count + 1; }
+    void OnDmaTxComplete() override {
+        dma_tx_count = dma_tx_count + 1;
+        IRQ_en(IRQ::TC, ENABLE);
+    }
     void OnTC() override {
         IRQ_en(IRQ::TC, DISABLE);
         wire_done = true;
     }
     void OnError(uint32_t mask) override { errors = mask; }
 };
-using U = USART::_1;
-#if defined(STM32G0)
-constinit AppUsart port(U::instance, 115200, U::TX::PB6, U::RX::PB7,
+using U = USART::_2;
+#if defined(STM32G0) || defined(STM32G4)
+constinit AppUsart port(U::instance, 115200, U::TX::PA2, U::RX::PA3,
                        DMA1_Channel4_BASE, DMA1_Channel5_BASE);
-#else
-constinit AppUsart port(U::instance, 115200, U::TX::PB6, U::RX::PB7,
-                       U::DMA::TX_DMA2_Stream7, U::DMA::RX_DMA2_Stream5);
+#elif defined(STM32L0)
+constinit AppUsart port(U::instance, 115200, U::TX::PA2, U::RX::PA3,
+                       U::DMA::TX_DMA1_Channel4, U::DMA::RX_DMA1_Channel5);
+#else  // STM32F4 / STM32F7
+constinit AppUsart port(U::instance, 115200, U::TX::PA2, U::RX::PA3,
+                       U::DMA::TX_DMA1_Stream6, U::DMA::RX_DMA1_Stream5);
 #endif
 alignas(32) static uint8_t rx[64], tx[32] = {'O', 'K', '\r', '\n'};
 void Setup() {
@@ -442,19 +542,20 @@ SysStatus BeginReceive(bool dma) {
 }
 SysStatus StartTransmit(bool dma) {
     port.wire_done = false;
-    SysStatus result = dma ? port.Send_DMA(tx, 4) : port.Send_IRQ(tx, 4);
-    if (result == SysStatus::OK) port.IRQ_en(USART::IRQ::TC, ENABLE);
-    return result;
+    return dma ? port.Send_DMA(tx, 4) : port.Send_IRQ(tx, 4);
 }
 ```
 
-### Consuming a packet, changing baud and polling
+### IRQ packet reception with parity
 
-This independent example uses IRQ RX, with no DMA. Poll() belongs in main. GetDataReceivedCount() is a pure query; clear readiness explicitly after consuming every byte. GetTxStatus()==OK permits source-buffer reuse, but changing baud also requires physical TC and stopped RX. Stop or finish reception first; use DeInit/SetUp to change frame format. SetParity() is a compatibility no-op. Blocking Receive reads the requested length and does not use IDLE as a packet boundary.
+Configure the peer for 19200 baud, eight data bits, even parity and one stop
+bit. Call `Setup()` once and `Poll()` from the main loop. Read the overflow count
+before arming the next packet. A new receive resets it.
 
 ```cpp
 #include "uart.hpp"
-constinit USART link(USART::_1::instance, 19200, USART::_1::TX::PB6, USART::_1::RX::PB7);
+using U = USART::_2;
+constinit USART link(U::instance, 19200, PIN{}, U::RX::PA3);
 static uint8_t packet[32];
 volatile uint32_t received_bytes = 0, overflow_bytes = 0;
 void Setup() {
@@ -470,12 +571,70 @@ void Poll() {
         received_bytes = count; // Consume packet[0..count) here.
         overflow_bytes = link.GetOverflowCount();
         link.ClearDataReceivedFlag();
-        if (link.Receive_IRQ(packet, sizeof packet) != SysStatus::OK)
-            System::DebugTrap("USART rearm");
+    } else if (link.GetRxStatus() != SysStatus::Error) {
+        return;
     }
+    if (link.Receive_IRQ(packet, sizeof packet) != SysStatus::OK)
+        System::DebugTrap("USART rearm");
 }
-SysStatus BlockingRead(uint8_t* destination, uint32_t length) {
-    return link.Receive(destination, length, 100); // Use while IRQ RX is stopped.
+```
+
+### RS-485 with a GPIO-controlled DE pin
+
+This transmit example connects USART2 TX to the transceiver and uses PB0 as
+active-high DE. Call `Setup()` once and `Reply()` from main. The TX interrupt
+queues the last byte before enabling the UART TC interrupt. `OnTC()` drops DE
+after the last stop bit. If the transceiver requires DE setup time before the
+first bit, provide it before starting `Send_IRQ()`.
+
+```cpp
+#include "uart.hpp"
+
+constinit PIN de(GPIOB_BASE, 0);
+class Rs485Tx : public USART {
+public:
+    using USART::USART;
+
+    SysStatus Reply(uint8_t* data, uint32_t count) {
+        if (sending) return SysStatus::Busy;
+        sending = true;
+        de.SetLevel(true);
+        const auto status = Send_IRQ(data, count);
+        if (status != SysStatus::OK) {
+            de.SetLevel(false);
+            sending = false;
+        }
+        return status;
+    }
+
+protected:
+    void OnTxEmpty() override {
+        USART::OnTxEmpty();
+        if (GetTxStatus() == SysStatus::OK) IRQ_en(IRQ::TC, ENABLE);
+    }
+
+    void OnTC() override {
+        IRQ_en(IRQ::TC, DISABLE);
+        de.SetLevel(false);
+        sending = false;
+    }
+
+private:
+    volatile bool sending = false; // Main starts TX; UART TC releases the bus.
+};
+
+using U = USART::_2;
+constinit Rs485Tx bus(U::instance, 115200, U::TX::PA2);
+static uint8_t reply[] = {'O', 'K', '\r', '\n'};
+
+void Setup() {
+    if (de.SetUp(PIN::TYPE::OUTPUT_PushPull) != SysInitStatus::InitOK ||
+        bus.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("RS-485 setup");
+}
+
+SysStatus Reply() {
+    return bus.Reply(reply, sizeof reply);
 }
 ```
 
@@ -564,7 +723,7 @@ SysStatus BlockingRead(uint8_t* destination, uint32_t length) {
 **`SetUp()`** применяет:
 
 - источник тактирования, выбранный в конструкторе (по умолчанию PCLK);
-- oversampling ×16;
+- oversampling ×16 для USART/UART;
 - формат кадра 8N1 (по умолчанию), 8E1, 8O1 или 8N2;
 - предделитель PRESC = /1 там, где есть этот регистр.
 
@@ -574,7 +733,9 @@ SysStatus BlockingRead(uint8_t* destination, uint32_t length) {
 BRR = (kernel_clock + baud/2) / baud,   16 ≤ BRR ≤ 65535,   baud ≤ kernel_clock / 16
 ```
 
-Нулевая или непредставимая скорость → `InitError`. Искусственного нижнего предела 9600 нет.
+Для LPUART используется `BRR = (256 * kernel_clock + baud/2) / baud` с пределами `0x300 ≤ BRR ≤ 0xFFFFF` и `baud ≤ kernel_clock / 3`. Для нулевой или непредставимой скорости возвращается `InitError`.
+
+Способ расчёта BRR закреплён в `Instance`. При удалении неиспользуемых секций прямые ссылки на обычные экземпляры USART позволяют линкеру убрать расчёт для LPUART, если приложение его не использует. Старый конструктор с CMSIS-указателем может сохранить этот расчёт из-за поиска экземпляра во время работы. Для постоянных аргументов формата кадра и FIFO компилятор может подготовить значения регистров в месте вызова.
 
 **Выводы:** используйте `USART::_N::TX/RX`. `PIN{}` оставляет направление неиспользуемым. Таблицы следуют тому, что объявлено в CMSIS-заголовке:
 
@@ -660,10 +821,10 @@ SysInitStatus status = link.SetUp();
 нужного DMA для DMA-методов. `NotInit`/`Busy` возвращаются прямо из статуса;
 повторной проверки указателя регистров и TE/RE нет. Вызывающий код использует
 направление, настроенное выводами конструктора, и сохраняет эту конфигурацию.
-DMA-запуск использует существующий `PrepareTransfer()` вместо отдельных методов
-адреса/счётчика с проверками. Источники TE/DME восстанавливаются той же операцией
-для повторного запуска после ошибки; NVIC при запуске не проверяется и не меняется.
-Источники UART включаются вместе, одним изменением каждого управляющего регистра.
+`SetUp()` регистрирует выбранные DMA-каналы и включает их векторы NVIC.
+При каждом запуске `PrepareTransfer()` задаёт буфер и одним изменением
+управляющего регистра включает TC/TE и DME на F4/F7. NVIC настраивается при
+инициализации. Источники UART включаются вместе, одним изменением каждого управляющего регистра.
 
 **Что означает «OK» при передаче:**
 
@@ -688,7 +849,7 @@ DMA-запуск использует существующий `PrepareTransfer(
 - При DMA RX на F4/F7 `OnIdle()` вызывается из прерывания **DMA RX** (после остановки); при приёме через IRQ — из прерывания USART.
 - Обработчики USART и его DMA не должны вытеснять друг друга.
 
-**Конец пакета по IDLE на G0/G4/L0.** IDLE отключает DMAR, запрашивает остановку DMA без ожидания и завершает пакет в прерывании USART; заполнение буфера обрабатывается в прерывании DMA RX.
+**Конец пакета по IDLE на G0/G4/L0.** IDLE отключает DMAR, запрашивает остановку DMA и завершает пакет в прерывании USART. Заполнение буфера обрабатывается в прерывании DMA RX. После запроса остановки драйвер читает текущий статус, чтобы дочитать оставшийся байт или хвост FIFO.
 
 > **Условие для G0/G4/L0.** к моменту остановки по IDLE последний запрос DMA уже должен быть обслужен. Прерывание DMA посреди переноса может оставить CNDTR недостоверным; такой пакет отбрасывается без чтения длины из DMA. Восстановление частичных данных после произвольной остановки не поддерживается. `Process()` и дополнительный таймер завершения не используются.
 
@@ -831,53 +992,148 @@ UART RX/DMAR отключаются один раз (по одному изме�
 
 Дополнительные полные сценарии ниже — независимые конфигурации. Функции настройки вызываются из main после System/RCC, если пример явно не настраивает RCC сам. Не запускайте одновременно примеры, занимающие одну периферию.
 
+- [Блокирующее эхо одного байта](#блокирующее-эхо-одного-байта)
+- [Приём пакетов через DMA на F4/F7, G0/G4 и L0](#приём-пакетов-через-dma-на-f4f7-g0g4-и-l0)
+- [Передача через DMA без RX](#передача-через-dma-без-rx)
+- [LPUART с DMA на G0, G4 и L0](#lpuart-с-dma-на-g0-g4-и-l0)
 - [Дополнительные действия в IRQ через наследование](#дополнительные-действия-в-irq-через-наследование)
-- [Разбор пакета, смена baudrate и блокирующий обмен](#разбор-пакета-смена-baudrate-и-блокирующий-обмен)
+- [Приём пакетов через IRQ с чётностью](#приём-пакетов-через-irq-с-чётностью)
+- [RS-485 с управлением DE через GPIO](#rs-485-с-управлением-de-через-gpio)
 
-**Минимальный порт (блокирующий/IRQ):**
+### Блокирующее эхо одного байта
+
+Пример использует USART2 на PA2/PA3. Вызовите `Setup()` один раз из main, а
+`EchoByte()` — в основном цикле. На другой стороне отправляйте по одному
+байту и ждите эхо перед отправкой следующего. `Timeout` означает, что
+истекли 100 мс ожидания в текущем вызове.
 
 ```cpp
 #include "uart.hpp"
-using U = USART::_3;
+using U = USART::_2;
 
-constinit USART port(U::instance, 115200, U::TX::PD8, U::RX::PD9);
+constinit USART port(U::instance, 115200, U::TX::PA2, U::RX::PA3);
 
-// В main, после инициализации System/RCC:
-if (port.SetUp() != SysInitStatus::InitOK)
-    System::DebugTrap("UART setup");
-```
+void Setup() {
+    if (port.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("USART setup");
+}
 
-**Приём пакетов через DMA (G0):**
-
-```cpp
-// G0: физические каналы выбираются явно, объекты DMA принадлежат UART.
-constinit USART uart(USART::_1::instance, 115200, USART::_1::TX::PB6, USART::_1::RX::PB7,
-                     DMA1_Channel4_BASE, DMA1_Channel5_BASE);
-alignas(32) static uint8_t packet[128];
-
-if (uart.SetUp() == SysInitStatus::InitOK)
-    uart.Receive_DMA(packet, sizeof(packet));
-
-// Основной цикл:
-if (uart.GetDataReceivedFlag()) {
-    uint32_t count = uart.GetDataReceivedCount();
-    // Обработать packet[0..count) до повторного запуска.
-    uart.ClearDataReceivedFlag();
-    uart.Receive_DMA(packet, sizeof(packet));
+SysStatus EchoByte() {
+    uint8_t byte = 0;
+    const auto status = port.Receive(&byte, 1, 100);
+    return status == SysStatus::OK ? port.Send(&byte, 1, 100) : status;
 }
 ```
 
-На F4/F7 в позициях DMA передайте `USART::_1::DMA::TX_DMA2_Stream7` и `USART::_1::DMA::RX_DMA2_Stream5`.
+### Приём пакетов через DMA на F4/F7, G0/G4 и L0
 
-Проверяйте каждый возвращаемый статус.
+Поместите одно из этих объявлений USART2 и общий код приёма ниже в один
+исходный файл. Во всех примерах PA3 используется для RX. Порт работает
+только на приём, поэтому пин и DMA для TX оставлены пустыми.
 
----
+**F4/F7.** Выберите именованный поток DMA для USART2 RX.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+constinit USART uart(U::instance, 115200, PIN{}, U::RX::PA3,
+                     {}, U::DMA::RX_DMA1_Stream5);
+```
+
+**G0/G4.** Выберите свободный физический канал DMA. Драйвер настроит для
+него запрос USART2 RX в DMAMUX.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+constinit USART uart(U::instance, 115200, PIN{}, U::RX::PA3,
+                     {}, DMA1_Channel5_BASE);
+```
+
+**L0.** Выберите именованный канал DMA для USART2 RX с заданным селектором
+CSELR. Этот маршрут доступен на L010 и L072.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+constinit USART uart(U::instance, 115200, PIN{}, U::RX::PA3,
+                     {}, U::DMA::RX_DMA1_Channel5);
+```
+
+Вызовите `SetupRx()` один раз, а `PollRx()` — в основном цикле. Приём
+заканчивается по IDLE или при заполнении 128 байт. Реализуйте
+`HandlePacket()` в приложении и обработайте буфер до выхода из функции.
+На F7 буфер занимает целые линии кеша по 32 байта. Разместите его в RAM,
+доступной DMA. Между пакетами нужна пауза на обработку и повторный запуск.
+
+```cpp
+alignas(32) static uint8_t packet[128];
+void HandlePacket(const uint8_t* data, uint32_t count);
+
+void ArmRx() {
+    if (uart.Receive_DMA(packet, sizeof packet) != SysStatus::OK)
+        System::DebugTrap("USART RX start");
+}
+
+void SetupRx() {
+    if (uart.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("USART setup");
+    ArmRx();
+}
+
+void PollRx() {
+    if (uart.GetDataReceivedFlag()) {
+        HandlePacket(packet, uart.GetDataReceivedCount());
+        uart.ClearDataReceivedFlag();
+        ArmRx();
+    } else if (uart.GetRxStatus() == SysStatus::Error) {
+        // Пакет отброшен. Запускаем новый приём.
+        ArmRx();
+    }
+}
+```
+
+### Передача через DMA без RX
+
+В этом примере USART2 отправляет сообщение из четырёх байт. Вызовите
+`SetupTx()` один раз, затем `SendStatus()` для отправки. `SendStatus()`
+возвращает `OK` после запуска DMA. Завершение или ошибку обмена проверяйте
+через `uart.GetTxStatus()`. Содержимое буфера сохраняйте до завершения
+передачи. На F7 выровненный буфер занимает отдельную кеш-линию в RAM,
+доступной DMA.
+
+```cpp
+#include "uart.hpp"
+using U = USART::_2;
+
+#if defined(STM32G0) || defined(STM32G4)
+constexpr auto tx_dma = DMA1_Channel4_BASE;
+#elif defined(STM32L0)
+constexpr auto tx_dma = U::DMA::TX_DMA1_Channel4;
+#else  // STM32F4 / STM32F7
+constexpr auto tx_dma = U::DMA::TX_DMA1_Stream6;
+#endif
+constinit USART uart(U::instance, 115200, U::TX::PA2, PIN{}, tx_dma);
+alignas(32) static uint8_t message[32] = {'O', 'K', '\r', '\n'};
+
+void SetupTx() {
+    if (uart.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("USART setup");
+}
+
+SysStatus SendStatus() {
+    return uart.Send_DMA(message, 4);
+}
+```
 
 ### LPUART с DMA на G0, G4 и L0
 
-В этих примерах LPUART работает от LSE на 9600 бод. Запустите LSE до вызова `SetUp()`.
+В этих примерах LPUART работает от LSE на 9600 бод. Запустите LSE до вызова
+`SetUp()`. Для приёма пакетов используйте общий код выше, заменив имя
+объекта `uart` на `link`.
 
 ```cpp
+#include "uart.hpp"
 #if defined(STM32G0B1xx)
 using U = USART::_LP2;
 constinit USART link(U::instance, 9600, U::TX::PB6, U::RX::PB7,
@@ -896,7 +1152,7 @@ constinit USART link(U::instance, 9600, U::TX::PC4, U::RX::PC5,
 
 ### Дополнительные действия в IRQ через наследование
 
-Переопределяются callbacks, а не HandleIRQ(): диспетчер объявлен final. В OnRxByte/OnTxEmpty нужен вызов базы для штатной обработки байтов; OnIdle/OnTC/OnDma*Complete/OnError — уведомления, база не нужна. При DMA байтовые callbacks не вызываются на каждый байт. Setup вызывается из main после System/RCC, BeginReceive запускает пакет, StartTransmit — только после физического завершения предыдущей передачи. TC включается после успешного старта, чтобы старый флаг простоя не приняли за окончание новой передачи. Буфер разбирается в main до повторного приёма; при ошибке проверяется GetRxStatus(). Счётчики пишет IRQ; их сброс из main нужно выполнять согласованно.
+Переопределяются callbacks, а не HandleIRQ(): диспетчер объявлен final. В OnRxByte/OnTxEmpty нужен вызов базы для штатной обработки байтов; OnIdle/OnTC/OnDma*Complete/OnError — уведомления, база не нужна. При DMA байтовые callbacks не вызываются на каждый байт. Setup вызывается из main после System/RCC, BeginReceive запускает пакет, StartTransmit — только после физического завершения предыдущей передачи. Прерывание TC включается после передачи последнего байта в периферию. Буфер разбирается в main до повторного приёма; при ошибке проверяется GetRxStatus(). Счётчики пишет IRQ; их сброс из main нужно выполнять согласованно.
 
 ```cpp
 #include "uart.hpp"
@@ -915,23 +1171,30 @@ protected:
     void OnTxEmpty() override {
         USART::OnTxEmpty();
         tx_irq_count = tx_irq_count + 1;
+        if (GetTxStatus() == SysStatus::OK) IRQ_en(IRQ::TC, ENABLE);
     }
     void OnIdle() override { idle_count = idle_count + 1; }
     void OnDmaRxComplete() override { dma_rx_count = dma_rx_count + 1; }
-    void OnDmaTxComplete() override { dma_tx_count = dma_tx_count + 1; }
+    void OnDmaTxComplete() override {
+        dma_tx_count = dma_tx_count + 1;
+        IRQ_en(IRQ::TC, ENABLE);
+    }
     void OnTC() override {
         IRQ_en(IRQ::TC, DISABLE);
         wire_done = true;
     }
     void OnError(uint32_t mask) override { errors = mask; }
 };
-using U = USART::_1;
-#if defined(STM32G0)
-constinit AppUsart port(U::instance, 115200, U::TX::PB6, U::RX::PB7,
+using U = USART::_2;
+#if defined(STM32G0) || defined(STM32G4)
+constinit AppUsart port(U::instance, 115200, U::TX::PA2, U::RX::PA3,
                        DMA1_Channel4_BASE, DMA1_Channel5_BASE);
-#else
-constinit AppUsart port(U::instance, 115200, U::TX::PB6, U::RX::PB7,
-                       U::DMA::TX_DMA2_Stream7, U::DMA::RX_DMA2_Stream5);
+#elif defined(STM32L0)
+constinit AppUsart port(U::instance, 115200, U::TX::PA2, U::RX::PA3,
+                       U::DMA::TX_DMA1_Channel4, U::DMA::RX_DMA1_Channel5);
+#else  // STM32F4 / STM32F7
+constinit AppUsart port(U::instance, 115200, U::TX::PA2, U::RX::PA3,
+                       U::DMA::TX_DMA1_Stream6, U::DMA::RX_DMA1_Stream5);
 #endif
 alignas(32) static uint8_t rx[64], tx[32] = {'O', 'K', '\r', '\n'};
 void Setup() {
@@ -942,19 +1205,21 @@ SysStatus BeginReceive(bool dma) {
 }
 SysStatus StartTransmit(bool dma) {
     port.wire_done = false;
-    SysStatus result = dma ? port.Send_DMA(tx, 4) : port.Send_IRQ(tx, 4);
-    if (result == SysStatus::OK) port.IRQ_en(USART::IRQ::TC, ENABLE);
-    return result;
+    return dma ? port.Send_DMA(tx, 4) : port.Send_IRQ(tx, 4);
 }
 ```
 
-### Разбор пакета, смена baudrate и блокирующий обмен
+### Приём пакетов через IRQ с чётностью
 
-Этот отдельный пример принимает через IRQ, без DMA. Poll() вызывается в main. GetDataReceivedCount() только читает длину; после разбора всех байтов готовность очищается явно. GetTxStatus()==OK разрешает переиспользовать исходный буфер, но для смены baudrate нужны также физический TC и остановленный RX. Сначала завершите приём; для смены формата кадра используйте DeInit/SetUp. SetParity() оставлен как пустой метод совместимости. Блокирующий Receive читает указанную длину и не заканчивает пакет по IDLE.
+Настройте вторую сторону на 19200 бод и формат 8E1. Вызовите `Setup()`
+один раз, а `Poll()` — в основном
+цикле. Считайте число байтов переполнения перед запуском следующего
+пакета. Новый приём обнуляет счётчик.
 
 ```cpp
 #include "uart.hpp"
-constinit USART link(USART::_1::instance, 19200, USART::_1::TX::PB6, USART::_1::RX::PB7);
+using U = USART::_2;
+constinit USART link(U::instance, 19200, PIN{}, U::RX::PA3);
 static uint8_t packet[32];
 volatile uint32_t received_bytes = 0, overflow_bytes = 0;
 void Setup() {
@@ -967,15 +1232,74 @@ void Setup() {
 void Poll() {
     if (link.GetDataReceivedFlag()) {
         uint32_t count = link.GetDataReceivedCount();
-        received_bytes = count; // Consume packet[0..count) here.
+        received_bytes = count; // Здесь обработайте packet[0..count).
         overflow_bytes = link.GetOverflowCount();
         link.ClearDataReceivedFlag();
-        if (link.Receive_IRQ(packet, sizeof packet) != SysStatus::OK)
-            System::DebugTrap("USART rearm");
+    } else if (link.GetRxStatus() != SysStatus::Error) {
+        return;
     }
+    if (link.Receive_IRQ(packet, sizeof packet) != SysStatus::OK)
+        System::DebugTrap("USART rearm");
 }
-SysStatus BlockingRead(uint8_t* destination, uint32_t length) {
-    return link.Receive(destination, length, 100); // Use while IRQ RX is stopped.
+```
+
+### RS-485 с управлением DE через GPIO
+
+Подключите TX USART2 к трансиверу, а PB0 — к входу DE, активному высоким
+уровнем. Вызовите `Setup()` один раз, а `Reply()` — из main. Обработчик
+передачи включает прерывание TC после записи последнего байта в USART.
+`OnTC()` снимает DE после последнего стоп-бита. Если трансиверу нужна
+задержка между установкой DE и первым битом, выдержите её до
+`Send_IRQ()`.
+
+```cpp
+#include "uart.hpp"
+
+constinit PIN de(GPIOB_BASE, 0);
+class Rs485Tx : public USART {
+public:
+    using USART::USART;
+
+    SysStatus Reply(uint8_t* data, uint32_t count) {
+        if (sending) return SysStatus::Busy;
+        sending = true;
+        de.SetLevel(true);
+        const auto status = Send_IRQ(data, count);
+        if (status != SysStatus::OK) {
+            de.SetLevel(false);
+            sending = false;
+        }
+        return status;
+    }
+
+protected:
+    void OnTxEmpty() override {
+        USART::OnTxEmpty();
+        if (GetTxStatus() == SysStatus::OK) IRQ_en(IRQ::TC, ENABLE);
+    }
+
+    void OnTC() override {
+        IRQ_en(IRQ::TC, DISABLE);
+        de.SetLevel(false);
+        sending = false;
+    }
+
+private:
+    volatile bool sending = false; // Main запускает TX, USART TC освобождает шину.
+};
+
+using U = USART::_2;
+constinit Rs485Tx bus(U::instance, 115200, U::TX::PA2);
+static uint8_t reply[] = {'O', 'K', '\r', '\n'};
+
+void Setup() {
+    if (de.SetUp(PIN::TYPE::OUTPUT_PushPull) != SysInitStatus::InitOK ||
+        bus.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("RS-485 setup");
+}
+
+SysStatus Reply() {
+    return bus.Reply(reply, sizeof reply);
 }
 ```
 

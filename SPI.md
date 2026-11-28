@@ -347,10 +347,10 @@ if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software) == SysInitStatus
 
 - At compile time (`constinit`): wrong request, TX and RX on the same resource, DMA not matching the direction.
 - In `SetUp()`: busy resources, hardware setup or registry failure → `InitError`; only resources acquired by this call are released.
-- `SetUp()` configures ownership, data width (= frame size), direction and the DR address.
-- Each DMA start uses `DMA_Sx::PrepareTransfer(addr, count, minc, 0)` to write
-  the address/count, update MINC and clear flags. TC/TE/DME sources stay configured
-  from `SetUpDMA()` and are not enabled again on each start. This low-level path
+- `SetUp()` acquires each direction, configures the frame width and DR address,
+  registers the handlers and enables their NVIC vectors.
+- Each DMA start uses `DMA_Sx::PrepareTransfer()` to write the address and count,
+  clear flags and set MINC together with TC/TE and, on F4/F7, DME. This low-level path
   has no repeated argument/state checks and never accesses NVIC. SPI request/IRQ
   gates are set together; RX DMA is armed before TX.
 - Cache maintenance remains before DMA starts. With application-controlled CS
@@ -471,32 +471,318 @@ protected:
 
 Additional complete scenarios below are independent configurations. Call setup functions from main after System/RCC initialization, unless the example explicitly configures RCC. Do not run examples that own the same peripheral simultaneously.
 
+- [Blocking master — read a flash ID](#blocking-master--read-a-flash-id)
+- [Two devices on one bus — IRQ and per-transfer CS](#two-devices-on-one-bus--irq-and-per-transfer-cs)
+- [16-bit full-duplex DMA on F4/F7, G0/G4 and L0](#16-bit-full-duplex-dma-on-f4f7-g0g4-and-l0)
+- [Master RX with only RX DMA](#master-rx-with-only-rx-dma)
+- [Master TX with one DMA and a repeated frame](#master-tx-with-one-dma-and-a-repeated-frame)
+- [Slave RX — end of packet on NSS rising edge](#slave-rx--end-of-packet-on-nss-rising-edge)
 - [Inherited callbacks, IRQ/DMA completion and per-transfer CS](#inherited-callbacks-irqdma-completion-and-per-transfer-cs)
 
-A minimal master. Check device/package availability and every returned status.
+### Blocking master — read a flash ID
+
+Connect SPI1 to a flash chip that supports JEDEC ID command `0x9F` in SPI mode 0.
+PB0 is the constructor's software CS. Call `Setup()` once and `ReadId()` from
+main. One four-byte exchange keeps CS low across the command and all three
+response bytes. Use the returned ID only on `OK`.
 
 ```cpp
 #include "spi.hpp"
 using S = SPI::_1;
 
 constinit SPI bus(S::instance, SPI::Direction::TXRX,
-                  S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6);
+    S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6, PIN(GPIOB_BASE, 0));
 
-// In main, after System/RCC initialization:
-if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software)
-        != SysInitStatus::InitOK)
-    System::DebugTrap("SPI setup");
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Byte, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV16) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
 
-uint8_t tx[] = {0x9F, 0, 0, 0}, rx[4];
-if (bus.SendReceive_IRQ(tx, rx, 4) == SysStatus::OK) {
-    while (bus.Process() == SysStatus::Busy) { /* other main-loop work */ }
-    // rx is valid if Process() returned OK; buffers must stay alive until then.
+SysStatus ReadId(uint8_t (&id)[3]) {
+    uint8_t tx[] = {0x9F, 0, 0, 0};
+    uint8_t rx[4];
+    const auto status = bus.Send_Receive(tx, rx, 4, 100);
+    if (status == SysStatus::OK) {
+        for (uint32_t i = 0; i < 3; ++i) id[i] = rx[i + 1];
+    }
+    return status;
 }
 ```
 
-More examples: shared bus (section 4), RX-only DMA (section 5), slave (section 7), DMA binding (section 8).
+### Two devices on one bus — IRQ and per-transfer CS
 
----
+Connect two SPI flashes with the same settings to SCK/MOSI/MISO. Each flash has
+its own active-low CS, on PB0 or PB1. Call `Setup()` once, choose a device with
+`StartReadId()`, then call `PollReadId()` from main after the start returns `OK`.
+While it returns `Busy`, the chosen CS stays under the driver's control. On
+`OK` the driver has released CS and the ID is ready. Start the next device
+after completion. If the exchange ends with `Error`, call `bus.DeInit()`
+and `Setup()` before retrying.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+
+constinit SPI bus(S::instance, SPI::Direction::TXRX,
+    S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6);
+constinit PIN cs_a(GPIOB_BASE, 0), cs_b(GPIOB_BASE, 1);
+static uint8_t tx[] = {0x9F, 0, 0, 0}, rx[4];
+
+void Setup() {
+    if (cs_a.SetUp(PIN::TYPE::OUTPUT_PushPull, PIN::OUTPUT_SPEED::Low,
+            PIN::LVL::HIGH) != SysInitStatus::InitOK ||
+        cs_b.SetUp(PIN::TYPE::OUTPUT_PushPull, PIN::OUTPUT_SPEED::Low,
+            PIN::LVL::HIGH) != SysInitStatus::InitOK ||
+        bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Byte, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV64) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartReadId(bool chip_b) {
+    return bus.SendReceive_IRQ(tx, rx, 4, chip_b ? &cs_b : &cs_a);
+}
+
+SysStatus PollReadId(uint8_t (&id)[3]) {
+    const auto status = bus.Process();
+    if (status == SysStatus::OK) {
+        for (uint32_t i = 0; i < 3; ++i) id[i] = rx[i + 1];
+    }
+    return status;
+}
+```
+
+### 16-bit full-duplex DMA on F4/F7, G0/G4 and L0
+
+Instantiate SPI1 with the two DMA bindings for your family. Start the source
+file with the include and alias below, then copy one binding pair and the
+common exchange code.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+```
+
+**F4/F7**
+
+```cpp
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA2_Stream3;
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA2_Stream0;
+```
+
+**G0/G4**
+
+```cpp
+constexpr SPI::DMAReq tx_dma = DMA1_Channel2_BASE;
+constexpr SPI::DMAReq rx_dma = DMA1_Channel3_BASE;
+```
+
+**L0**
+
+```cpp
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA1_Channel3;
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA1_Channel2;
+```
+
+F4/F7 bind DMA2 streams by name. G0/G4 select two distinct free physical DMA
+channels, and SPI sets their DMAMUX requests. L0 binds named channels with
+CSELR selection.
+
+Call `Setup()` once and then `StartExchange()`. The count is three **frames**
+(six bytes per direction). Both buffers are separate and aligned to keep whole
+cache lines on F7. Place them in DMA-accessible RAM. After a successful start,
+call `PollExchange()` from main until it leaves `Busy`. It copies the
+received frames only on `OK`. Call `ResetBus()` from main to recover after
+`Error` or to cancel a timed-out
+exchange when the application supplies its own deadline.
+
+```cpp
+constinit SPI bus(S::instance, SPI::Direction::TXRX,
+    S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6, PIN(GPIOB_BASE, 0), tx_dma, rx_dma);
+
+constexpr uint32_t frame_count = 3;
+alignas(32) static uint16_t tx[16] = {0x1234, 0x5678, 0x9ABC};
+alignas(32) static uint16_t rx[16];
+
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Half_Word, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV16) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartExchange() {
+    return bus.SendReceive_DMA(tx, rx, frame_count);
+}
+
+SysStatus PollExchange(uint16_t (&reply)[frame_count]) {
+    const auto status = bus.Process();
+    if (status == SysStatus::OK) {
+        for (uint32_t i = 0; i < frame_count; ++i) reply[i] = rx[i];
+    }
+    return status;
+}
+
+void ResetBus() {
+    bus.DeInit();
+    Setup();
+}
+```
+
+### Master RX with only RX DMA
+
+Use this configuration when the peripheral can supply data without a MOSI
+command. Connect SCK, MISO and CS. The SPI TX interrupt feeds dummy frames
+internally to generate the clock while RX DMA fills the buffer. Call `Setup()`
+once. After `StartRead()` returns `OK`, call `bus.Process()` from main until it
+returns a terminal status. Read `samples` on `OK`. Choose the divider so the
+TX IRQ can keep up with SCK. Place the buffer in DMA-accessible RAM.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+
+#if defined(STM32G0) || defined(STM32G4)
+constexpr SPI::DMAReq rx_dma = DMA1_Channel3_BASE;
+#elif defined(STM32L0)
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA1_Channel2;
+#else  // STM32F4 / STM32F7
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA2_Stream0;
+#endif
+
+constinit SPI bus(S::instance, SPI::Direction::RX,
+    S::SCK::PA5, PIN{}, S::MISO::PA6, PIN(GPIOB_BASE, 0), {}, rx_dma);
+alignas(32) static uint8_t samples[32];
+
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Byte, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV64) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartRead() {
+    return bus.Receive_DMA(samples, sizeof samples);
+}
+```
+
+### Master TX with one DMA and a repeated frame
+
+Connect SCK, MOSI and CS. Call `Setup()` once, then use, for example,
+`StartPattern(0xA55A, 64)` to send 64 copies of one 16-bit frame.
+`DISABLE` turns off memory address increment. After a successful start,
+call `bus.Process()` from main until it leaves `Busy`. Keep the source in
+DMA-accessible RAM. The next pattern can start after `Process()` returns `OK`.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+
+#if defined(STM32G0) || defined(STM32G4)
+constexpr SPI::DMAReq tx_dma = DMA1_Channel2_BASE;
+#elif defined(STM32L0)
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA1_Channel3;
+#else  // STM32F4 / STM32F7
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA2_Stream3;
+#endif
+
+constinit SPI bus(S::instance, SPI::Direction::TX,
+    S::SCK::PA5, S::MOSI::PA7, PIN{}, PIN(GPIOB_BASE, 0), tx_dma);
+alignas(32) static uint16_t frame;
+
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Half_Word, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV16) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartPattern(uint16_t value, uint16_t frames) {
+    const auto status = bus.GetStatus();
+    if (status != SysStatus::OK) return status;
+    if (frames == 0) return SysStatus::Error;
+    frame = value;
+    return bus.Send_DMA(&frame, frames, DISABLE);
+}
+```
+
+### Slave RX — end of packet on NSS rising edge
+
+Wire SPI1 NSS to PA4, SCK to PA5 and MOSI to PA7. Hold NSS high during setup.
+On F4/F7/G0 the example sets up `EXTI_Line` first, then SPI selects the NSS
+alternate function. On G4/L0 configure a rising-edge EXTI for PA4 before
+`Setup()` and call `NssRisingIRQ()` after acknowledging the interrupt.
+Keep SPI and NSS EXTI at the same preemption priority.
+
+Call `Setup()` once and `Poll()` in main. Implement `HandlePacket()` to
+consume the stored frames before it returns. If the master sends more than
+32 frames, the handler receives the stored prefix and the truncation flag.
+Use an SCK that lets the RX IRQ keep up. The master waits until the slave has
+processed and re-armed before asserting NSS again.
+
+```cpp
+#include "spi.hpp"
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
+#include "exti.hpp"
+#endif
+
+using S = SPI::_1;
+constexpr PIN nss = S::SS::PA4;
+constinit SPI slave(S::instance, SPI::Direction::RX,
+    S::SCK::PA5, S::MOSI::PA7, PIN{}, nss);
+static uint8_t packet[32];
+void HandlePacket(const uint8_t* data, uint32_t frames, bool truncated);
+
+void NssRisingIRQ() {
+    slave.NssReleased();
+}
+
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
+class NssEdge : public EXTI_Line {
+public:
+    using EXTI_Line::EXTI_Line;
+protected:
+    void OnInterrupt() override { NssRisingIRQ(); }
+};
+constinit NssEdge nss_edge(nss, EXTI_Line::Edge::Rising);
+#endif
+
+void SetupSpi() {
+    if (slave.SetUp(SPI::Master_sel::Slave, SPI::NSS_ctrl::Hard)
+            != SysInitStatus::InitOK)
+        System::DebugTrap("SPI slave setup");
+}
+
+void Arm() {
+    if (slave.Receive_IRQ(packet, sizeof packet) != SysStatus::OK)
+        System::DebugTrap("SPI slave start");
+}
+
+void Setup() {
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
+    if (nss_edge.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("SPI NSS EXTI setup");
+#endif
+    SetupSpi();
+    Arm();
+}
+
+void Poll() {
+    const auto status = slave.Process();
+    if (status == SysStatus::Busy) return;
+    if (status == SysStatus::OK) {
+        HandlePacket(packet, slave.GetDataReceivedCount(), slave.IsTruncated());
+    } else if (status == SysStatus::Error) {
+        slave.DeInit();
+        SetupSpi();
+    } else {
+        System::DebugTrap("SPI slave is not initialized");
+    }
+    Arm();
+}
+```
 
 ### Inherited callbacks, IRQ/DMA completion and per-transfer CS
 
@@ -927,10 +1213,10 @@ constinit SPI bus(SPI::_1::instance, SPI::Direction::TXRX, SPI::_1::SCK::PA5,
 
 - При компиляции (`constinit`): неверный запрос, один ресурс для TX и RX, DMA несовместимого направления.
 - В `SetUp()`: занятый DMA, ошибка настройки или регистрации → `InitError`; освобождается только захваченное этим вызовом.
-- Ширина данных DMA соответствует размеру кадра.
-- Каждый DMA-запуск использует `DMA_Sx::PrepareTransfer(addr, count, minc, 0)`:
-  записываются адрес/счётчик, обновляется MINC, очищаются флаги. Источники
-  TC/TE/DME остаются настроенными в `SetUpDMA()` и повторно не включаются.
+- `SetUp()` захватывает оба выбранных направления, настраивает ширину кадра и
+  адрес DR, регистрирует обработчики и включает их векторы NVIC.
+- При каждом запуске `DMA_Sx::PrepareTransfer()` записывает адрес и счётчик,
+  очищает флаги и устанавливает MINC вместе с TC/TE и DME на F4/F7.
   Проверок аргументов/состояния и обращений к NVIC в этой операции нет.
   Источники SPI устанавливаются вместе; RX DMA включается перед TX.
 - Обслуживание кеша остаётся перед запуском DMA. Если приложение активировало
@@ -1048,32 +1334,324 @@ protected:
 
 Дополнительные полные сценарии ниже — независимые конфигурации. Функции настройки вызываются из main после System/RCC, если пример явно не настраивает RCC сам. Не запускайте одновременно примеры, занимающие одну периферию.
 
+- [Блокирующий master — чтение ID флеш-памяти](#блокирующий-master--чтение-id-флеш-памяти)
+- [Два устройства на шине — IRQ и CS на транзакцию](#два-устройства-на-шине--irq-и-cs-на-транзакцию)
+- [Дуплексный DMA с 16-битными кадрами на F4/F7, G0/G4 и L0](#дуплексный-dma-с-16-битными-кадрами-на-f4f7-g0g4-и-l0)
+- [Master RX с одним DMA на приём](#master-rx-с-одним-dma-на-приём)
+- [Master TX с одним DMA и повтором кадра](#master-tx-с-одним-dma-и-повтором-кадра)
+- [Slave RX — конец пакета по фронту NSS](#slave-rx--конец-пакета-по-фронту-nss)
 - [Наследование, завершение IRQ/DMA и CS на одну транзакцию](#наследование-завершение-irqdma-и-cs-на-одну-транзакцию)
 
-Минимальный master. Проверьте наличие блока/выводов в корпусе и каждый возвращаемый статус.
+### Блокирующий master — чтение ID флеш-памяти
+
+Подключите к SPI1 флеш-память, которая поддерживает команду JEDEC ID
+`0x9F` в режиме SPI mode 0. PB0 задан в конструкторе как программный CS.
+Вызовите `Setup()` один раз, затем `ReadId()` из main. За один обмен в
+четыре байта CS остаётся активным на время команды и трёх байтов
+ответа. Используйте ID при результате `OK`.
 
 ```cpp
 #include "spi.hpp"
 using S = SPI::_1;
 
 constinit SPI bus(S::instance, SPI::Direction::TXRX,
-                  S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6);
+    S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6, PIN(GPIOB_BASE, 0));
 
-// В main, после инициализации System/RCC:
-if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software)
-        != SysInitStatus::InitOK)
-    System::DebugTrap("SPI setup");
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Byte, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV16) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
 
-uint8_t tx[] = {0x9F, 0, 0, 0}, rx[4];
-if (bus.SendReceive_IRQ(tx, rx, 4) == SysStatus::OK) {
-    while (bus.Process() == SysStatus::Busy) { /* другая работа основного цикла */ }
-    // rx достоверен, если Process() вернул OK; буферы должны жить до этого момента.
+SysStatus ReadId(uint8_t (&id)[3]) {
+    uint8_t tx[] = {0x9F, 0, 0, 0};
+    uint8_t rx[4];
+    const auto status = bus.Send_Receive(tx, rx, 4, 100);
+    if (status == SysStatus::OK) {
+        for (uint32_t i = 0; i < 3; ++i) id[i] = rx[i + 1];
+    }
+    return status;
 }
 ```
 
-Другие примеры: общая шина (раздел 4), приём только через RX DMA (раздел 5), slave (раздел 7), привязка DMA (раздел 8).
+### Два устройства на шине — IRQ и CS на транзакцию
 
----
+Подключите две флеш-микросхемы с одинаковыми настройками к SCK/MOSI/MISO.
+У каждой свой активный низким уровнем CS, на PB0 или PB1. Вызовите `Setup()`
+один раз, выберите микросхему через `StartReadId()` и после успешного запуска
+вызывайте `PollReadId()` из main. Пока возвращается `Busy`, выбранным CS
+управляет драйвер. При `OK` CS уже снят и ID доступен. Запускайте обмен со
+второй микросхемой после завершения первого. Если обмен закончился с
+`Error`, перед повтором вызовите `bus.DeInit()` и `Setup()`.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+
+constinit SPI bus(S::instance, SPI::Direction::TXRX,
+    S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6);
+constinit PIN cs_a(GPIOB_BASE, 0), cs_b(GPIOB_BASE, 1);
+static uint8_t tx[] = {0x9F, 0, 0, 0}, rx[4];
+
+void Setup() {
+    if (cs_a.SetUp(PIN::TYPE::OUTPUT_PushPull, PIN::OUTPUT_SPEED::Low,
+            PIN::LVL::HIGH) != SysInitStatus::InitOK ||
+        cs_b.SetUp(PIN::TYPE::OUTPUT_PushPull, PIN::OUTPUT_SPEED::Low,
+            PIN::LVL::HIGH) != SysInitStatus::InitOK ||
+        bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Byte, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV64) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartReadId(bool chip_b) {
+    return bus.SendReceive_IRQ(tx, rx, 4, chip_b ? &cs_b : &cs_a);
+}
+
+SysStatus PollReadId(uint8_t (&id)[3]) {
+    const auto status = bus.Process();
+    if (status == SysStatus::OK) {
+        for (uint32_t i = 0; i < 3; ++i) id[i] = rx[i + 1];
+    }
+    return status;
+}
+```
+
+### Дуплексный DMA с 16-битными кадрами на F4/F7, G0/G4 и L0
+
+Создайте SPI1 с парой DMA-привязок для своего семейства. Сначала поместите в
+исходный файл include и псевдоним ниже, затем одну пару привязок и общий
+код обмена.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+```
+
+**F4/F7**
+
+```cpp
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA2_Stream3;
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA2_Stream0;
+```
+
+**G0/G4**
+
+```cpp
+constexpr SPI::DMAReq tx_dma = DMA1_Channel2_BASE;
+constexpr SPI::DMAReq rx_dma = DMA1_Channel3_BASE;
+```
+
+**L0**
+
+```cpp
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA1_Channel3;
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA1_Channel2;
+```
+
+На F4/F7 потоки DMA2 задаются именованными маршрутами. На G0/G4 выберите
+два разных свободных физических канала, SPI выставит их запросы через
+DMAMUX. На L0 именованные каналы содержат селекторы CSELR.
+
+Вызовите `Setup()` один раз, затем `StartExchange()`. Длина задана в
+**кадрах** — три кадра, по шесть байт в каждом направлении. Буферы
+раздельные и выровнены для работы с целыми кеш-линиями на F7. Разместите
+их в RAM, доступной DMA. После успешного старта вызывайте `PollExchange()`
+из main, пока он возвращает `Busy`. При результате `OK` функция копирует
+полученные кадры в массив приложения.
+Вызывайте `ResetBus()` из main для восстановления после `Error` или
+отмены обмена по таймауту, который отслеживает приложение.
+
+```cpp
+constinit SPI bus(S::instance, SPI::Direction::TXRX,
+    S::SCK::PA5, S::MOSI::PA7, S::MISO::PA6, PIN(GPIOB_BASE, 0), tx_dma, rx_dma);
+
+constexpr uint32_t frame_count = 3;
+alignas(32) static uint16_t tx[16] = {0x1234, 0x5678, 0x9ABC};
+alignas(32) static uint16_t rx[16];
+
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Half_Word, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV16) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartExchange() {
+    return bus.SendReceive_DMA(tx, rx, frame_count);
+}
+
+SysStatus PollExchange(uint16_t (&reply)[frame_count]) {
+    const auto status = bus.Process();
+    if (status == SysStatus::OK) {
+        for (uint32_t i = 0; i < frame_count; ++i) reply[i] = rx[i];
+    }
+    return status;
+}
+
+void ResetBus() {
+    bus.DeInit();
+    Setup();
+}
+```
+
+### Master RX с одним DMA на приём
+
+Этот вариант подходит, если устройство выдаёт данные без команды на MOSI.
+Подключите SCK, MISO и CS. Прерывание TX подаёт в SPI фиктивные кадры для
+генерации тактов, а RX DMA заполняет буфер. Вызовите `Setup()` один раз.
+После успешного `StartRead()` вызывайте `bus.Process()` из main до
+завершения обмена. Читайте `samples` при результате `OK`. Подберите
+делитель так, чтобы TX IRQ успевал за SCK. Разместите буфер в RAM,
+доступной DMA.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+
+#if defined(STM32G0) || defined(STM32G4)
+constexpr SPI::DMAReq rx_dma = DMA1_Channel3_BASE;
+#elif defined(STM32L0)
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA1_Channel2;
+#else  // STM32F4 / STM32F7
+constexpr SPI::DMAReq rx_dma = S::DMA::RX_DMA2_Stream0;
+#endif
+
+constinit SPI bus(S::instance, SPI::Direction::RX,
+    S::SCK::PA5, PIN{}, S::MISO::PA6, PIN(GPIOB_BASE, 0), {}, rx_dma);
+alignas(32) static uint8_t samples[32];
+
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Byte, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV64) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartRead() {
+    return bus.Receive_DMA(samples, sizeof samples);
+}
+```
+
+### Master TX с одним DMA и повтором кадра
+
+Подключите SCK, MOSI и CS. Вызовите `Setup()` один раз, затем, например,
+`StartPattern(0xA55A, 64)` для отправки 64 копий одного 16-битного кадра.
+Параметр `DISABLE` отключает инкремент адреса памяти. После успешного
+старта вызывайте `bus.Process()` из main, пока он возвращает `Busy`.
+Разместите источник в RAM, доступной DMA. Следующую посылку можно
+запустить после результата `OK` от `Process()`.
+
+```cpp
+#include "spi.hpp"
+using S = SPI::_1;
+
+#if defined(STM32G0) || defined(STM32G4)
+constexpr SPI::DMAReq tx_dma = DMA1_Channel2_BASE;
+#elif defined(STM32L0)
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA1_Channel3;
+#else  // STM32F4 / STM32F7
+constexpr SPI::DMAReq tx_dma = S::DMA::TX_DMA2_Stream3;
+#endif
+
+constinit SPI bus(S::instance, SPI::Direction::TX,
+    S::SCK::PA5, S::MOSI::PA7, PIN{}, PIN(GPIOB_BASE, 0), tx_dma);
+alignas(32) static uint16_t frame;
+
+void Setup() {
+    if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software,
+            SPI::Data_frame_format::Half_Word, SPI::Frame_Format::MSB,
+            SPI::cPolPha::None, SPI::BaudRate::DIV16) != SysInitStatus::InitOK)
+        System::DebugTrap("SPI setup");
+}
+
+SysStatus StartPattern(uint16_t value, uint16_t frames) {
+    const auto status = bus.GetStatus();
+    if (status != SysStatus::OK) return status;
+    if (frames == 0) return SysStatus::Error;
+    frame = value;
+    return bus.Send_DMA(&frame, frames, DISABLE);
+}
+```
+
+### Slave RX — конец пакета по фронту NSS
+
+Подключите NSS SPI1 к PA4, SCK к PA5 и MOSI к PA7. Во время настройки
+держите NSS высоким. На F4/F7/G0 пример сначала настраивает `EXTI_Line`,
+затем SPI переводит NSS в альтернативную функцию. На G4/L0 настройте
+EXTI по восходящему фронту PA4 до `Setup()` и после подтверждения
+прерывания вызывайте `NssRisingIRQ()`. У SPI и NSS EXTI должен быть
+одинаковый приоритет вытеснения.
+
+Вызовите `Setup()` один раз и `Poll()` из main. Реализуйте
+`HandlePacket()` и обработайте сохранённые кадры до выхода из функции.
+Если master отправил больше 32 кадров, функция получит сохранённое начало
+пакета и признак усечения. Выберите SCK с учётом времени обслуживания
+RX IRQ. Следующий пакет master начинает после обработки и повторного
+запуска приёма.
+
+```cpp
+#include "spi.hpp"
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
+#include "exti.hpp"
+#endif
+
+using S = SPI::_1;
+constexpr PIN nss = S::SS::PA4;
+constinit SPI slave(S::instance, SPI::Direction::RX,
+    S::SCK::PA5, S::MOSI::PA7, PIN{}, nss);
+static uint8_t packet[32];
+void HandlePacket(const uint8_t* data, uint32_t frames, bool truncated);
+
+void NssRisingIRQ() {
+    slave.NssReleased();
+}
+
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
+class NssEdge : public EXTI_Line {
+public:
+    using EXTI_Line::EXTI_Line;
+protected:
+    void OnInterrupt() override { NssRisingIRQ(); }
+};
+constinit NssEdge nss_edge(nss, EXTI_Line::Edge::Rising);
+#endif
+
+void SetupSpi() {
+    if (slave.SetUp(SPI::Master_sel::Slave, SPI::NSS_ctrl::Hard)
+            != SysInitStatus::InitOK)
+        System::DebugTrap("SPI slave setup");
+}
+
+void Arm() {
+    if (slave.Receive_IRQ(packet, sizeof packet) != SysStatus::OK)
+        System::DebugTrap("SPI slave start");
+}
+
+void Setup() {
+#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
+    if (nss_edge.SetUp() != SysInitStatus::InitOK)
+        System::DebugTrap("SPI NSS EXTI setup");
+#endif
+    SetupSpi();
+    Arm();
+}
+
+void Poll() {
+    const auto status = slave.Process();
+    if (status == SysStatus::Busy) return;
+    if (status == SysStatus::OK) {
+        HandlePacket(packet, slave.GetDataReceivedCount(), slave.IsTruncated());
+    } else if (status == SysStatus::Error) {
+        slave.DeInit();
+        SetupSpi();
+    } else {
+        System::DebugTrap("SPI slave is not initialized");
+    }
+    Arm();
+}
+```
 
 ### Наследование, завершение IRQ/DMA и CS на одну транзакцию
 

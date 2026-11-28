@@ -30,9 +30,9 @@
 | Family | Hardware block |
 | --- | --- |
 | F4 | I2C v1 (SR1/SR2, CCR/TRISE) |
-| F7, G0 | I2C v2 (TIMINGR, NBYTES/RELOAD) |
+| F7, G0, G4, L0 | I2C v2 (TIMINGR, NBYTES/RELOAD) |
 
-The API is the same on all families; the hardware differences are handled inside.
+The transfer API is shared. The hardware implementation is selected at compile time. Instance, pin and DMA definitions live in `src/hardware/i2c/`.
 
 **Not supported:** slave mode, and the separate FMPI2C1 block of some F4 devices.
 
@@ -44,7 +44,7 @@ Declare the object at file scope with `constinit` (or as `static constinit` insi
 
 - `I2C::_N::instance`;
 - named SCL and SDA pins of that instance;
-- optional TX and RX DMA: named routes `_N::DMA::...` on F4/F7, physical channel addresses `DMAx_Channely_BASE` on G0 (the request ID comes from the peripheral).
+- optional TX and RX DMA: named routes `_N::DMA::...` on F4/F7/L0, physical channel addresses `DMAx_Channely_BASE` on G0/G4. The request ID on G0/G4 follows I2Cx and direction.
 
 What happens with a wrong argument:
 
@@ -84,7 +84,7 @@ A repeated `SetUp()` requires `DeInit()` first. On failure only what this call a
 **Timing is computed at compile time.**
 
 - APB1 comes from `ClockSystem::GetAPB1Clock<clocks>()`, which shares RCC's preparation and validation — no duplicated PLL/divider formulas.
-- F4: CCR/TRISE/FREQ are precomputed. F7/G0: TIMINGR is precomputed.
+- F4: CCR/TRISE/FREQ are precomputed. I2C v2 uses precomputed TIMINGR.
 - An invalid clock configuration, speed or timing is a **build error**.
 - Before touching GPIO/registers/DMA, `SetUp()` compares this APB1 with `System::APB1BusClock` (the value published by RCC) and returns `InitError` on mismatch. This is a check of the nominal value, not a measurement — always check the RCC init result yourself.
 - Changing RCC behind ClockSystem's back, or recalculating timing at run time, is not supported.
@@ -93,11 +93,13 @@ A repeated `SetUp()` requires `DeInit()` first. On failure only what this call a
 
 | Speed | Rate | Families |
 | --- | --- | --- |
-| `STANDARD` (default) | 100 kHz | F4, F7, G0 |
-| `FAST` | 400 kHz | F4, F7, G0 |
-| `FAST_PLUS` | 1 MHz | F7, G0 (with suitable clock and electrical conditions) |
+| `STANDARD` (default) | 100 kHz | F4, F7, G0, G4, L0 |
+| `FAST` | 400 kHz | F4, F7, G0, G4, L0 |
+| `FAST_PLUS` | 1 MHz | F7, G0, G4 and L0 with Fm+ support (e.g. L072) |
 
-**F7/G0 timing search** (`src/tools/i2c_timing_utility.hpp`) runs only in the compiler. The old 128-entry RAM table (2.5 KB) and the run-time search are gone. The algorithm keeps ST's ordering:
+For `FAST_PLUS`, choose pins rated for Fm+ on the selected package and pull-ups sized for the bus. The driver enables the instance's SYSCFG drive bit. L010 supports 100/400 kHz only. With devices that use the shortest compliant data setup time, use at least 20 MHz PCLK for Fm+.
+
+**I2C v2 timing search** (`src/tools/i2c_timing_utility.hpp`) runs only in the compiler. The old 128-entry RAM table (2.5 KB) and the run-time search are gone. The algorithm keeps ST's ordering:
 
 1. for each PRESC, take the first valid SCLDEL/SDADEL;
 2. then choose the smallest period error (first match wins a tie);
@@ -121,7 +123,7 @@ The old `SetUp(SPEED)` and `SetUp<pclk_hz, SPEED>()` were removed.
 **Arguments:**
 
 - `addr` — 7-bit address **not shifted** (0…0x7F).
-- `len` — number of bytes, up to 65535. F7/G0 split it into ≤255-byte NBYTES chunks internally (RELOAD); your buffer length is unaffected.
+- `len` — number of bytes, up to 65535. I2C v2 splits long transfers into NBYTES chunks of up to 255 bytes. On L0, reads over 255 bytes return `Error` before START in blocking, IRQ and DMA mode (receive RELOAD erratum).
 - `REG::_8BIT` / `REG::_16BIT` — one or two register-address bytes, high byte first.
 - `ReadReg` uses a repeated START between the register address and the read.
 
@@ -146,7 +148,7 @@ The old `SetUp(SPEED)` and `SetUp<pclk_hz, SPEED>()` were removed.
 
 ## 5. IRQ and Completion
 
-**Registration.** `SetUp()` registers the I2C event/error handler (one shared vector on G0) and separate TX/RX DMA handlers. Each DMA handler reads only its own stream/channel through `GetIRQFlags()` with the public `FLAG_TC`/`FLAG_ERRORS` masks; half-transfer is not used. A full registry or a duplicate registration → `InitError`. On G0, when TX and RX DMA share one vector, that needs **two** registry slots.
+**Registration.** `SetUp()` registers the I2C event/error handler (separate EV/ER lines on F4/F7/G4 and a combined line on L0/G0) and separate TX/RX DMA handlers. Each DMA handler reads only its own stream/channel through `GetIRQFlags()` with the public `FLAG_TC`/`FLAG_ERRORS` masks; half-transfer is not used. A full registry or a duplicate registration → `InitError`. On G0/L0, when TX and RX DMA share one vector, that needs **two** registry slots.
 
 **Rules for the application:**
 
@@ -160,15 +162,16 @@ The old `SetUp(SPEED)` and `SetUp<pclk_hz, SPEED>()` were removed.
 | --- | --- |
 | F4 TX | after BTF and issuing STOP |
 | F4 RX DMA | STOP is issued after DMA TC (for a 1-byte read — right after ADDR) |
-| F7/G0 | **both** STOPF (bus phase done) **and** DMA TC are required |
+| F7/G0/G4/L0 | **both** STOPF (bus phase done) **and** DMA TC are required |
 
 - F4 does not wait for STOP to clear. A new start returns `Busy` while STOP/BUSY are still set.
-- F7/G0: if STOPF arrives first, the object stays `Busy` until the DMA interrupt; if TC arrives first, the TC source is disabled and the flag kept until the bus finishes. Success additionally requires the DMA remaining count to be zero. For CPU transfers STOPF also checks that the register address and data were fully sent.
+- I2C v2: if STOPF arrives first, the object stays `Busy` until the DMA interrupt; if TC arrives first, the TC source is disabled and the flag kept until the bus finishes. Success additionally requires the DMA remaining count to be zero. For CPU transfers STOPF also checks that the register address and data were fully sent.
 
 **Errors:**
 
 - F4/F7: the driver requests a DMA stop and finishes on TC or TE with EN = 0.
-- G0: the failed packet is discarded after the stop command; CNDTR is not interpreted as partial data.
+- G0/G4/L0: the failed packet is discarded after the stop command; CNDTR is not interpreted as partial data.
+- I2C v2 clears a standalone BERR as prescribed by the controller errata. ARLO and NACK still end the transfer with an error.
 - No waits for EN/STOP and no unbounded FIFO draining inside interrupts.
 
 An incomplete transfer is never reported as success. If expected events never arrive, the object may stay `Busy` — the external deadline + `Abort()` cover this too.
@@ -198,7 +201,7 @@ protected:
 
 ## 7. Cache and Noncacheable DMA Memory
 
-**DMA buffer policy.** The last constructor argument is `System::CachePolicy`, fixed for the object. `Cacheable` is the default and accepts any valid DMA buffer, including non-cacheable memory; the F7 driver performs its normal cache operations without detecting the memory region. `NonCacheable` skips every cache call for both TX and RX. The application must then place **every** buffer used by that object entirely in DTCM or non-cacheable MPU memory; a cacheable buffer in this mode is a caller error. The policy does not place buffers or configure MPU. F4/G0 perform no cache operations with either value. DMA completion and buffer ownership requirements remain unchanged.
+**DMA buffer policy.** The last constructor argument is `System::CachePolicy`, fixed for the object. `Cacheable` is the default and accepts any valid DMA buffer, including non-cacheable memory; the F7 driver performs its normal cache operations without detecting the memory region. `NonCacheable` skips every cache call for both TX and RX. The application must then place **every** buffer used by that object entirely in DTCM or non-cacheable MPU memory; a cacheable buffer in this mode is a caller error. The policy does not place buffers or configure MPU. F4/G0/G4/L0 perform no cache operations with either value. DMA completion and buffer ownership requirements remain unchanged.
 
 F7 example (supply only non-cacheable buffers to this object):
 
@@ -209,7 +212,7 @@ constinit I2C bus(I::instance, I::SCL::PB8, I::SDA::PB9,
     System::CachePolicy::NonCacheable);
 ```
 
-Relevant on F7 (data cache); on F4/G0 the cache helpers are empty.
+Relevant on F7 (data cache); on F4/G0/G4/L0 the cache helpers are empty.
 
 | Direction | Before DMA | After success |
 | --- | --- | --- |
@@ -230,7 +233,7 @@ Relevant on F7 (data cache); on F4/G0 the cache helpers are empty.
 | Value | Read-modify-write of control registers |
 | --- | --- |
 | `0` | plain `SET_BIT`/`CLEAR_BIT`/`MODIFY_REG` |
-| `1` | ST `ATOMIC_*`: LDREX/STREX on F4/F7; short PRIMASK save/mask/restore on G0 |
+| `1` | ST `ATOMIC_*`: LDREX/STREX on F4/F7/G4; short PRIMASK save/mask/restore on G0/L0 |
 
 - `DMA_USE_ATOMIC` controls the DMA CR/CCR independently.
 - Rebuild the library and application after changing it — a `#define` only in `main.cpp` is not enough.
@@ -272,15 +275,23 @@ Setup (same `clocks` for RCC and I2C):
 #include "i2c.hpp"
 
 constexpr ClockSystem::Config clocks{};   // HSI, all dividers /1
-#if defined(STM32G0)
+using Bus = I2C::_1;
+#if defined(STM32G0) || defined(STM32G4)
 constexpr I2C::DMAReq tx = DMA1_Channel1_BASE;
 constexpr I2C::DMAReq rx = DMA1_Channel2_BASE;
+#elif defined(STM32L0)
+constexpr I2C::DMAReq tx = Bus::DMA::TX_DMA1_Channel2;
+constexpr I2C::DMAReq rx = Bus::DMA::RX_DMA1_Channel3;
 #else
-constexpr I2C::DMAReq tx = I2C::_1::DMA::TX_DMA1_Stream6;
-constexpr I2C::DMAReq rx = I2C::_1::DMA::RX_DMA1_Stream0;
+constexpr I2C::DMAReq tx = Bus::DMA::TX_DMA1_Stream6;
+constexpr I2C::DMAReq rx = Bus::DMA::RX_DMA1_Stream0;
 #endif
 
-constinit I2C bus(I2C::_1::instance, I2C::_1::SCL::PB8, I2C::_1::SDA::PB9, tx, rx);
+#if defined(STM32G4)
+constinit I2C bus(Bus::instance, Bus::SCL::PB8, Bus::SDA::PB9, tx, rx);
+#else
+constinit I2C bus(Bus::instance, Bus::SCL::PB6, Bus::SDA::PB7, tx, rx);
+#endif
 
 // In main:
 if (System::Init() != SysInitStatus::InitOK) return;
@@ -360,6 +371,9 @@ bool Poll() {
 
 ## See Also
 
+- [RM0440](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) — G4 I2C and DMAMUX.
+- [RM0376](https://www.st.com/resource/en/reference_manual/rm0376-ultralowpower-stm32l0x2-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) — L0x2 I2C and CSELR.
+- [ES0483](https://www.st.com/resource/en/errata_sheet/es0483-stm32l010xx-device-errata-stmicroelectronics.pdf) · [ES0292](https://www.st.com/resource/en/errata_sheet/es0292-stm32l07xxxl08xxx-device-errata-stmicroelectronics.pdf) — L0 I2C errata.
 - [RM0444, DMAMUX input assignment](https://www.st.com/resource/en/reference_manual/rm0444-stm32g0x1-advanced-armbased-32bit-mcus-stmicroelectronics.pdf): I2C1 10/11, I2C2 12/13, I2C3 62/63.
 - [RM0090, DMA1 request mapping](https://www.st.com/resource/en/reference_manual/rm0090-stm32f407-advanced-armbased-32bit-mcus-stmicroelectronics.pdf): I2C3 RX Stream2 CH3.
 - [RM0431, DMA1 request mapping](https://www.st.com/resource/en/reference_manual/rm0431-stm32f72xxx-and-stm32f73xxx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf): F72/F73 I2C1–3.
@@ -398,9 +412,9 @@ bool Poll() {
 | Семейство | Аппаратный блок |
 | --- | --- |
 | F4 | I2C v1 (SR1/SR2, CCR/TRISE) |
-| F7, G0 | I2C v2 (TIMINGR, NBYTES/RELOAD) |
+| F7, G0, G4, L0 | I2C v2 (TIMINGR, NBYTES/RELOAD) |
 
-API одинаков на всех семействах, различия аппаратуры учтены внутри.
+API передачи общий. Аппаратная реализация выбирается при сборке. Описания экземпляров, пинов и DMA находятся в `src/hardware/i2c/`.
 
 **Не поддерживаются:** режим ведомого (slave) и отдельный блок FMPI2C1 некоторых F4.
 
@@ -412,7 +426,7 @@ API одинаков на всех семействах, различия апп
 
 - `I2C::_N::instance`;
 - именованные выводы SCL и SDA этого экземпляра;
-- необязательные TX и RX DMA: именованные маршруты `_N::DMA::...` на F4/F7, адреса физических каналов `DMAx_Channely_BASE` на G0 (номер запроса берётся из периферии).
+- необязательные TX и RX DMA: именованные маршруты `_N::DMA::...` на F4/F7/L0, адреса физических каналов `DMAx_Channely_BASE` на G0/G4. На G0/G4 запрос определяется по I2Cx и направлению.
 
 Что происходит при неверном аргументе:
 
@@ -433,15 +447,23 @@ API одинаков на всех семействах, различия апп
 
 ```cpp
 constexpr ClockSystem::Config clocks{}; // HSI, делители шин /1.
-#if defined(STM32G0)
+using Bus = I2C::_1;
+#if defined(STM32G0) || defined(STM32G4)
 constexpr I2C::DMAReq tx = DMA1_Channel1_BASE;
 constexpr I2C::DMAReq rx = DMA1_Channel2_BASE;
+#elif defined(STM32L0)
+constexpr I2C::DMAReq tx = Bus::DMA::TX_DMA1_Channel2;
+constexpr I2C::DMAReq rx = Bus::DMA::RX_DMA1_Channel3;
 #else
-constexpr I2C::DMAReq tx = I2C::_1::DMA::TX_DMA1_Stream6;
-constexpr I2C::DMAReq rx = I2C::_1::DMA::RX_DMA1_Stream0;
+constexpr I2C::DMAReq tx = Bus::DMA::TX_DMA1_Stream6;
+constexpr I2C::DMAReq rx = Bus::DMA::RX_DMA1_Stream0;
 #endif
 
-constinit I2C bus(I2C::_1::instance, I2C::_1::SCL::PB8, I2C::_1::SDA::PB9, tx, rx);
+#if defined(STM32G4)
+constinit I2C bus(Bus::instance, Bus::SCL::PB8, Bus::SDA::PB9, tx, rx);
+#else
+constinit I2C bus(Bus::instance, Bus::SCL::PB6, Bus::SDA::PB7, tx, rx);
+#endif
 // В main: одна и та же конфигурация для RCC и I2C.
 if (System::Init() != SysInitStatus::InitOK) return;
 if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK) return;
@@ -449,8 +471,8 @@ auto init = bus.SetUp<clocks, I2C::SPEED::FAST>();
 ```
 
 - Без DMA аргументы TX/RX DMA опускаются; политика кеша по умолчанию — `Cacheable`.
-- На F4/F7 именованный `DMAReq` уже содержит поток/канал (CHSEL), периферию и направление; несовместимая привязка при `constinit` — ошибка компиляции.
-- На G0 приложение выбирает физический канал, источник DMAMUX драйвер берёт из I2Cx и направления.
+- На F4/F7/L0 именованный `DMAReq` содержит поток или канал, селектор CHSEL/CSELR, периферию и направление. Несовместимая привязка при `constinit` даёт ошибку компиляции.
+- На G0/G4 приложение выбирает физический канал, а запрос DMAMUX определяется по I2Cx и направлению.
 - Один ресурс DMA нельзя одновременно закрепить за TX и RX или за другим потребителем.
 
 **`SetUp()`:**
@@ -464,25 +486,27 @@ auto init = bus.SetUp<clocks, I2C::SPEED::FAST>();
 
 | Скорость | Частота | Семейства |
 | --- | --- | --- |
-| `STANDARD` (по умолчанию) | 100 кГц | F4, F7, G0 |
-| `FAST` | 400 кГц | F4, F7, G0 |
-| `FAST_PLUS` | 1 МГц | F7, G0 (при подходящем тактировании и электрических параметрах) |
+| `STANDARD` (по умолчанию) | 100 кГц | F4, F7, G0, G4, L0 |
+| `FAST` | 400 кГц | F4, F7, G0, G4, L0 |
+| `FAST_PLUS` | 1 МГц | F7, G0, G4 и L0 с поддержкой Fm+ (например, L072) |
 
 `InitError` возвращается при: повторной настройке, несовпадении APB1 с конфигурацией, отсутствующей периферии, занятом DMA или отказе регистрации IRQ. При отказе удаляются только записи, добавленные этим вызовом, и освобождаются захваченные им DMA. Проверяйте возвращённый статус.
+
+Для `FAST_PLUS` выбирайте выводы с поддержкой Fm+ у конкретного корпуса и подтяжки под параметры шины. Драйвер включает соответствующий бит в SYSCFG. На L010 доступны 100/400 кГц. Если устройство на шине использует минимальное допустимое время установки данных, для Fm+ нужна PCLK от 20 МГц.
 
 ### Расчёт во время компиляции
 
 **Передавайте в `SetUp<clocks, SPEED>()` тот же `clocks`, что и в `ClockSystem::Init<clocks>()`.**
 
 - APB1 берётся из `ClockSystem::GetAPB1Clock<clocks>()` — тот же расчёт и те же проверки, что у RCC; копий формул PLL/делителей в I2C нет.
-- F4: заранее рассчитываются CCR/TRISE/FREQ. F7/G0: TIMINGR.
+- F4: заранее рассчитываются CCR/TRISE/FREQ. Для I2C v2 рассчитывается TIMINGR.
 - Неверная конфигурация тактирования, скорость или тайминги — **ошибка сборки**.
 - Без второго параметра выбирается STANDARD: `bus.SetUp<clocks>()`.
 - Старые `SetUp(SPEED)` и `SetUp<pclk_hz, SPEED>()` удалены.
 
 **Проверка при запуске.** До изменения регистров, GPIO, DMA и регистрации IRQ `SetUp()` сравнивает рассчитанную APB1 с `System::APB1BusClock`. Несовпадение → `InitError` без захвата ресурсов. Это сравнение с частотой, опубликованной RCC, а не измерение генератора. Изменение RCC в обход System/ClockSystem не поддерживается; результат System/RCC Init проверяйте до настройки I2C. Частота фиксирована на всё время работы I2C.
 
-**Поиск таймингов F7/G0** (`src/tools/i2c_timing_utility.hpp`) выполняет только компилятор. Старая C-утилита, статический массив на 128 записей (2560 байт RAM) и поиск во время работы удалены. Порядок выбора ST сохранён:
+**Поиск таймингов I2C v2** (`src/tools/i2c_timing_utility.hpp`) выполняет только компилятор. Старая C-утилита, статический массив на 128 записей (2560 байт RAM) и поиск во время работы удалены. Порядок выбора ST сохранён:
 
 1. для каждого PRESC берётся первый подходящий SCLDEL/SDADEL;
 2. затем выбирается минимальная ошибка периода (при равенстве — первый вариант);
@@ -504,7 +528,7 @@ auto init = bus.SetUp<clocks, I2C::SPEED::FAST>();
 **Аргументы:**
 
 - `addr` — 7-битный адрес **без сдвига** (0…0x7F).
-- `len` — число байтов, до 65535. F7/G0 внутри разбивают его на порции NBYTES ≤ 255 (RELOAD); длина вашего буфера от этого не меняется.
+- `len` — число байтов, до 65535. I2C v2 делит длинные передачи на порции NBYTES до 255 байт. На L0 чтение свыше 255 байт возвращает `Error` до START в блокирующем режиме, IRQ и DMA из-за errata приёма с RELOAD.
 - `REG::_8BIT` / `REG::_16BIT` — один или два байта адреса регистра, старший первым.
 - `ReadReg` использует повторный START между адресом регистра и чтением.
 
@@ -543,7 +567,7 @@ if (bus.Receive_DMA(0x68, buffer, sizeof(buffer)) == SysStatus::OK) {
 
 ## 5. IRQ и завершение
 
-**Регистрация.** `SetUp()` регистрирует обработчик событий/ошибок I2C (на G0 — один общий вектор) и отдельные обработчики DMA TX/RX. Каждый DMA-обработчик читает только свой поток/канал через `GetIRQFlags()` с публичными масками `FLAG_TC`/`FLAG_ERRORS`; прерывание половины передачи (HT) не используется. Заполненный реестр или повторная регистрация → `InitError`. На G0 общий вектор для двух направлений требует **двух** мест в IRQ_Registry.
+**Регистрация.** `SetUp()` регистрирует обработчик событий и ошибок I2C (отдельные EV/ER на F4/F7/G4 и совмещённый вектор на L0/G0) и отдельные обработчики DMA TX/RX. Каждый DMA-обработчик читает только свой поток/канал через `GetIRQFlags()` с публичными масками `FLAG_TC`/`FLAG_ERRORS`; прерывание половины передачи (HT) не используется. Заполненный реестр или повторная регистрация → `InitError`. На G0/L0 общий вектор для двух направлений требует **двух** мест в IRQ_Registry.
 
 **Правила для приложения:**
 
@@ -557,15 +581,16 @@ if (bus.Receive_DMA(0x68, buffer, sizeof(buffer)) == SysStatus::OK) {
 | --- | --- |
 | F4 TX | после BTF и выдачи STOP |
 | F4 RX DMA | STOP формируется после DMA TC (при чтении одного байта — сразу после ADDR) |
-| F7/G0 | нужны **оба** события: STOPF (фаза шины окончена) **и** DMA TC |
+| F7/G0/G4/L0 | нужны **оба** события: STOPF (фаза шины окончена) **и** DMA TC |
 
 - F4 не ждёт снятия STOP: следующий запуск возвращает `Busy`, пока STOP/BUSY ещё установлены.
-- F7/G0: если STOPF пришёл первым, объект остаётся `Busy` до прерывания DMA; если первым пришёл TC, источник TC выключается, а флаг сохраняется до завершения шины. Для успеха остаток счётчика DMA обязан быть нулём. При передаче через CPU STOPF дополнительно проверяет, что адрес регистра и данные переданы полностью.
+- I2C v2: если STOPF пришёл первым, объект остаётся `Busy` до прерывания DMA; если первым пришёл TC, источник TC выключается, а флаг сохраняется до завершения шины. Для успеха остаток счётчика DMA обязан быть нулём. При передаче через CPU STOPF дополнительно проверяет, что адрес регистра и данные переданы полностью.
 
 **Ошибки:**
 
 - F4/F7: драйвер запрашивает остановку DMA и завершает передачу по TC или TE при EN = 0.
-- G0: ошибочный пакет отбрасывается после команды остановки; CNDTR не используется как длина частичных данных.
+- G0/G4/L0: ошибочный пакет отбрасывается после команды остановки; CNDTR не используется как длина частичных данных.
+- I2C v2 очищает одиночный BERR согласно errata. ARLO и NACK завершают передачу с ошибкой.
 - Внутри прерываний нет ожиданий EN/STOP и циклов опустошения FIFO.
 
 Неполная передача никогда не публикуется как успешная. Если ожидаемые события не пришли, объект может остаться `Busy` — для этого и нужны внешний срок и `Abort()`.
@@ -606,7 +631,7 @@ constinit I2C bus(I::instance, I::SCL::PB8, I::SDA::PB9,
     System::CachePolicy::NonCacheable);
 ```
 
-Актуально для F7 (кеш данных); на F4/G0 методы кеша пустые.
+Обслуживание кеша применяется на F7. На F4/G0/G4/L0 операции с кешем отсутствуют.
 
 | Направление | Перед DMA | После успеха |
 | --- | --- | --- |
@@ -627,7 +652,7 @@ constinit I2C bus(I::instance, I::SCL::PB8, I::SDA::PB9,
 | Значение | «Прочитать-изменить-записать» управляющих регистров |
 | --- | --- |
 | `0` | обычные `SET_BIT`/`CLEAR_BIT`/`MODIFY_REG` |
-| `1` | `ATOMIC_*` от ST: LDREX/STREX на F4/F7; краткое сохранение/маскирование/восстановление PRIMASK на G0 |
+| `1` | `ATOMIC_*` от ST: LDREX/STREX на F4/F7/G4; краткое сохранение/маскирование/восстановление PRIMASK на G0/L0 |
 
 - `DMA_USE_ATOMIC` независимо управляет регистрами CR/CCR самого DMA.
 - После изменения пересоберите драйверы и приложение — `#define` только в `main.cpp` недостаточно.
@@ -669,15 +694,23 @@ constinit I2C bus(I::instance, I::SCL::PB8, I::SDA::PB9,
 #include "i2c.hpp"
 
 constexpr ClockSystem::Config clocks{};   // HSI, все делители /1
-#if defined(STM32G0)
+using Bus = I2C::_1;
+#if defined(STM32G0) || defined(STM32G4)
 constexpr I2C::DMAReq tx = DMA1_Channel1_BASE;
 constexpr I2C::DMAReq rx = DMA1_Channel2_BASE;
+#elif defined(STM32L0)
+constexpr I2C::DMAReq tx = Bus::DMA::TX_DMA1_Channel2;
+constexpr I2C::DMAReq rx = Bus::DMA::RX_DMA1_Channel3;
 #else
-constexpr I2C::DMAReq tx = I2C::_1::DMA::TX_DMA1_Stream6;
-constexpr I2C::DMAReq rx = I2C::_1::DMA::RX_DMA1_Stream0;
+constexpr I2C::DMAReq tx = Bus::DMA::TX_DMA1_Stream6;
+constexpr I2C::DMAReq rx = Bus::DMA::RX_DMA1_Stream0;
 #endif
 
-constinit I2C bus(I2C::_1::instance, I2C::_1::SCL::PB8, I2C::_1::SDA::PB9, tx, rx);
+#if defined(STM32G4)
+constinit I2C bus(Bus::instance, Bus::SCL::PB8, Bus::SDA::PB9, tx, rx);
+#else
+constinit I2C bus(Bus::instance, Bus::SCL::PB6, Bus::SDA::PB7, tx, rx);
+#endif
 
 // В main:
 if (System::Init() != SysInitStatus::InitOK) return;
@@ -757,6 +790,9 @@ bool Poll() {
 
 ## См. также
 
+- [RM0440](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) — G4 I2C and DMAMUX.
+- [RM0376](https://www.st.com/resource/en/reference_manual/rm0376-ultralowpower-stm32l0x2-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) — L0x2 I2C and CSELR.
+- [ES0483](https://www.st.com/resource/en/errata_sheet/es0483-stm32l010xx-device-errata-stmicroelectronics.pdf) · [ES0292](https://www.st.com/resource/en/errata_sheet/es0292-stm32l07xxxl08xxx-device-errata-stmicroelectronics.pdf) — L0 I2C errata.
 - [RM0444, DMAMUX input assignment](https://www.st.com/resource/en/reference_manual/rm0444-stm32g0x1-advanced-armbased-32bit-mcus-stmicroelectronics.pdf): I2C1 10/11, I2C2 12/13, I2C3 62/63.
 - [RM0090, DMA1 request mapping](https://www.st.com/resource/en/reference_manual/rm0090-stm32f407-advanced-armbased-32bit-mcus-stmicroelectronics.pdf): I2C3 RX Stream2 CH3.
 - [RM0431, DMA1 request mapping](https://www.st.com/resource/en/reference_manual/rm0431-stm32f72xxx-and-stm32f73xxx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf): F72/F73 I2C1–3.

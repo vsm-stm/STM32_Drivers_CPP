@@ -418,7 +418,8 @@ public:
 	 * The caller guarantees count, width/alignment, pins/direction and valid minc.
 	 * Only the presence of the requested DMA direction is checked additionally.
 	 * DMA preparation updates address/count/MINC without NVIC access or waits.
-	 * DMA IRQ sources are configured once by SetUpDMA().
+	 * SetUp() registers DMA handlers; each transfer enables the DMA sources
+	 * while programming the buffer and count.
 	 * Send_DMA requires TX DMA; Receive_DMA requires RX DMA; SendReceive_DMA both.
 	 * Direction::TX uses only TX DMA. Direction::RX master uses RX DMA plus TX IRQ
 	 * for dummy clocks; slave RX uses only RX DMA. It never needs a second DMA.
@@ -503,12 +504,14 @@ private:
 	static constexpr uint32_t DMA_MASK = SPI_CR2_TXDMAEN | SPI_CR2_RXDMAEN;
 	// Motorola SPI without hardware CRC; TI frame errors are not applicable.
 	static constexpr uint32_t SPI_ERRORS = SPI_SR_OVR | SPI_SR_MODF;
-	// DMA source bits (not ISR flags); configure once and mask together on error.
+	// DMA source bits (not ISR flags). Mask errors together on failure.
 	static constexpr uint32_t DMA_ERROR_IRQ_MASK = static_cast<uint32_t>(DMA_Sx::IRQ::TE)
 #if defined(STM32F4) || defined(STM32F7)
 		| static_cast<uint32_t>(DMA_Sx::IRQ::DME)
 #endif
 		;
+	static constexpr uint32_t DMA_TRANSFER_IRQ_MASK = DMA_ERROR_IRQ_MASK
+		| static_cast<uint32_t>(DMA_Sx::IRQ::TC);
 
 	PIN* _active_ss = &_ss; ///< Current software CS; constructor SS while idle.
 	const uint8_t* _tx_data = nullptr;

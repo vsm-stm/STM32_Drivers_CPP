@@ -1,6 +1,6 @@
 #include "i2c.hpp"
 
-#if defined(STM32G0) || defined(STM32F7)
+#if !defined(STM32F4)
 static constexpr uint32_t CR1_IE_ALL = I2C_CR1_TXIE | I2C_CR1_RXIE | I2C_CR1_TCIE
 	| I2C_CR1_STOPIE | I2C_CR1_NACKIE | I2C_CR1_ERRIE;
 static constexpr uint32_t CR1_DMAEN = I2C_CR1_TXDMAEN | I2C_CR1_RXDMAEN;
@@ -10,44 +10,39 @@ static constexpr uint32_t CR2_CTRL = I2C_CR2_ITEVTEN | I2C_CR2_ITBUFEN | I2C_CR2
 	| I2C_CR2_DMAEN | I2C_CR2_LAST;
 static constexpr uint32_t SR1_ERR = I2C_SR1_BERR | I2C_SR1_ARLO | I2C_SR1_AF;
 #endif
+static constexpr uint32_t DMA_IRQ_MASK = dma_hw::IRQ_TC | dma_hw::IRQ_TE
+#if defined(STM32F4) || defined(STM32F7)
+	| static_cast<uint32_t>(DMA_Sx::IRQ::DME)
+#endif
+	;
 
 // Initialization/ownership changes are main-only. The application serializes
 // starts/Abort/DeInit with this object's I2C and DMA IRQs; its handlers do not nest.
-SysInitStatus I2C::Apply(uint32_t timing, SPEED speed, uint32_t expected_pclk)
+SysInitStatus I2C::Apply(uint32_t timing, [[maybe_unused]] bool fast_plus, uint32_t expected_pclk)
 {
 	// Check RCC's published APB1 before changing registers or acquiring resources.
 	if (I2Cx || System::APB1BusClock != expected_pclk) return SysInitStatus::InitError;
-	I2Cx = reinterpret_cast<I2C_TypeDef*>(_instance.periph);
-
-	_timing = timing;
-#if defined(STM32F4)
-	(void)speed; // F4 register configuration is entirely encoded in timing.
+#if !defined(STM32F4)
+	if (fast_plus && !_instance.fmp_bit) return SysInitStatus::InitError;
 #endif
+	I2Cx = reinterpret_cast<I2C_TypeDef*>(_instance.periph);
 
 	I2C_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
 	(void)*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg);
 	I2C_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
 	I2C_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
+#if !defined(STM32F4)
 	if (_instance.ksel_mask) I2C_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.ksel_reg), _instance.ksel_mask);
+#endif
 	_scl.SetUp(PIN::TYPE::AF_OD_PulUp, PIN::OUTPUT_SPEED::High);
 	_sda.SetUp(PIN::TYPE::AF_OD_PulUp, PIN::OUTPUT_SPEED::High);
-#if defined(STM32G0) || defined(STM32F7)
-#if defined(STM32G0)
-	I2C_SET_BIT(RCC->APBENR2, RCC_APBENR2_SYSCFGEN);
-	(void)RCC->APBENR2;
-	auto& fmp = SYSCFG->CFGR1;
-#else
-	I2C_SET_BIT(RCC->APB2ENR, RCC_APB2ENR_SYSCFGEN);
-	(void)RCC->APB2ENR;
-	auto& fmp = SYSCFG->PMC;
-#endif
-	if (speed == SPEED::FAST_PLUS) I2C_SET_BIT(fmp, _instance.fmp_bit);
-	else I2C_CLEAR_BIT(fmp, _instance.fmp_bit);
-	I2Cx->CR1 = 0;
-	I2Cx->TIMINGR = _timing;
-	I2Cx->CR1 = I2C_CR1_PE;
-#else
+#if defined(STM32F4)
+	_timing = timing;
 	ResetPeriph();
+#else
+	SetFastModePlus(fast_plus);
+	I2Cx->TIMINGR = timing;
+	I2Cx->CR1 = I2C_CR1_PE;
 #endif
 	if (SetUpDMA() != SysInitStatus::InitOK) {
 		I2Cx->CR1 = 0;
@@ -74,8 +69,8 @@ SysInitStatus I2C::Apply(uint32_t timing, SPEED speed, uint32_t expected_pclk)
 				const bool was_enabled = NVIC_GetEnableIRQ(irqs[j]) != 0;
 				NVIC_DisableIRQ(irqs[j]);
 				IRQ_Registry::Unregister(irqs[j], handlers[j]);
-				if (was_enabled && IRQ_Registry::HasHandlers(irqs[j])) NVIC_EnableIRQ(irqs[j]);
-				else if (!IRQ_Registry::HasHandlers(irqs[j])) NVIC_ClearPendingIRQ(irqs[j]);
+				if (!IRQ_Registry::HasHandlers(irqs[j])) NVIC_ClearPendingIRQ(irqs[j]);
+				else if (was_enabled) NVIC_EnableIRQ(irqs[j]);
 			}
 			if (_dma_tx.HasSelection()) _dma_tx.Release();
 			if (_dma_rx.HasSelection()) _dma_rx.Release();
@@ -90,6 +85,30 @@ SysInitStatus I2C::Apply(uint32_t timing, SPEED speed, uint32_t expected_pclk)
 	return SysInitStatus::InitOK;
 }
 
+#if !defined(STM32F4)
+void I2C::SetFastModePlus(bool enable)
+{
+	const uint32_t mask = _instance.fmp_bit;
+	if (!mask) return;
+#if defined(STM32G0)
+	I2C_SET_BIT(RCC->APBENR2, RCC_APBENR2_SYSCFGEN);
+	(void)RCC->APBENR2;
+	auto& reg = SYSCFG->CFGR1;
+#else
+	I2C_SET_BIT(RCC->APB2ENR, RCC_APB2ENR_SYSCFGEN);
+	(void)RCC->APB2ENR;
+#if defined(STM32F7)
+	auto& reg = SYSCFG->PMC;
+#elif defined(STM32L0)
+	auto& reg = SYSCFG->CFGR2;
+#elif defined(STM32G4)
+	auto& reg = SYSCFG->CFGR1;
+#endif
+#endif
+	I2C_MODIFY_REG(reg, mask, enable ? mask : 0U);
+}
+#endif
+
 SysInitStatus I2C::SetUpDMA()
 {
 	DMA_Sx* const streams[2] = { &_dma_tx, &_dma_rx };
@@ -97,7 +116,6 @@ SysInitStatus I2C::SetUpDMA()
 		if (!streams[i]->HasSelection()) continue;
 		DMA_Sx::StreamSettings cfg;
 		cfg.direction = i ? DMA_Sx::DIR::From_Per : DMA_Sx::DIR::To_Per;
-		cfg.data_size = DMA_Sx::SIZE::Byte;
 		cfg.minc = true;
 #if defined(STM32F4)
 		cfg.per_address = reinterpret_cast<uint32_t>(&I2Cx->DR);
@@ -194,16 +212,20 @@ SysStatus I2C::Begin(Mode mode, uint8_t addr, uint16_t reg, uint8_t reg_len,
 					 uint8_t* buf, uint16_t len, bool read)
 {
 	if (!I2Cx) return SysStatus::NotInit;
-	if (addr > 0x7F || reg_len > 2 || (len && !buf) || (read && !len)) return SysStatus::Error;
+	if (addr > 0x7F || (len && !buf) || (read && !len)) return SysStatus::Error;
+#if defined(STM32L0)
+	// A multi-byte RELOAD receive can lose the last byte of a chunk (L0 errata).
+	if (read && len > NBYTES_MAX) return SysStatus::Error;
+#endif
 	if (_state != State::Idle) return SysStatus::Busy;
 
 	DMA_Sx& dma = read ? _dma_rx : _dma_tx;
-	if (mode == Mode::Dma && (!dma.HasSelection() || !len)) return SysStatus::Error;
+	if (mode == Mode::Dma && (!dma.HasSelection() || !len || dma.IsEnabled())) return SysStatus::Error;
 
 	// Bus held by another master/slave (or, F4, our STOP still pending)
-#if defined(STM32G0) || defined(STM32F7)
+#if !defined(STM32F4)
 	const bool bus_busy = (I2Cx->ISR & I2C_ISR_BUSY) != 0u;
-#elif defined(STM32F4)
+#else
 	const bool bus_busy = (I2Cx->SR2 & I2C_SR2_BUSY) || (I2Cx->CR1 & I2C_CR1_STOP);
 #endif
 	if (bus_busy) return SysStatus::Busy;
@@ -229,18 +251,11 @@ SysStatus I2C::Begin(Mode mode, uint8_t addr, uint16_t reg, uint8_t reg_len,
 			else      System::CacheClean(buf, len);
 		}
 #endif
-		if (dma.SetMemAddr(reinterpret_cast<uint32_t>(buf)) != SysStatus::OK
-			|| dma.SetCount(len) != SysStatus::OK) return SysStatus::Error;
-		dma.ClearFlags();
-		dma.Enable_IRQ(DMA_Sx::IRQ::TE, false);
-		dma.Enable_IRQ(DMA_Sx::IRQ::TC, false);
-#if defined(STM32F4) || defined(STM32F7)
-		dma.Enable_IRQ(DMA_Sx::IRQ::DME, false);
-#endif
+		dma.PrepareTransfer(reinterpret_cast<uint32_t>(buf), len, ENABLE, DMA_IRQ_MASK);
 		dma.Stream_EN(ENABLE);
 	}
 
-#if defined(STM32G0) || defined(STM32F7)
+#if !defined(STM32F4)
 	// START, address and byte count are one CR2 write: the first state is
 	// the first byte to move. Register bytes always go through TXIS (CPU);
 	// data through TXIS/RXNE (Poll, Irq) or the DMA request (Dma).
@@ -252,7 +267,7 @@ SysStatus I2C::Begin(Mode mode, uint8_t addr, uint16_t reg, uint8_t reg_len,
 	uint32_t cr1 = 0;
 	if (mode != Mode::Poll)
 		cr1 |= I2C_CR1_ERRIE | I2C_CR1_NACKIE | I2C_CR1_STOPIE | I2C_CR1_TCIE;
-	if (mode == Mode::Irq)
+	if (mode == Mode::Irq && first != State::Stop)
 		cr1 |= (first == State::RxData) ? I2C_CR1_RXIE : I2C_CR1_TXIE;
 	if (mode == Mode::Dma)
 		cr1 |= reg_len ? I2C_CR1_TXIE : (read ? I2C_CR1_RXDMAEN : I2C_CR1_TXDMAEN);
@@ -267,7 +282,7 @@ SysStatus I2C::Begin(Mode mode, uint8_t addr, uint16_t reg, uint8_t reg_len,
 		_left = static_cast<uint32_t>(reg_len) + len;
 		LoadNBytes(sadd | (read ? I2C_CR2_RD_WRN : 0u) | I2C_CR2_START);
 	}
-#elif defined(STM32F4)
+#else
 	I2Cx->SR1 = 0;                                 // clear stale error flags (rc_w0)
 	I2C_CLEAR_BIT(I2Cx->CR1, I2C_CR1_POS);
 
@@ -294,9 +309,11 @@ SysStatus I2C::Run(uint8_t addr, uint16_t reg, uint8_t reg_len,
 
 	// Poll mode is serviced only here; IRQ sources stay disabled.
 	const uint32_t tick = System::GetTick();
-	while (IsBusy()) {
-		Process(StatusReg());
-		if (IsBusy() && System::GetTick() - tick >= timeout) {
+	State state = _state;
+	while (state != State::Idle) {
+		Process(StatusReg(), state);
+		state = _state;
+		if (state != State::Idle && System::GetTick() - tick >= timeout) {
 			_err = ERR::Timeout;
 			ResetPeriph();
 			Complete(false);
@@ -306,93 +323,83 @@ SysStatus I2C::Run(uint8_t addr, uint16_t reg, uint8_t reg_len,
 	return (_err == ERR::None) ? SysStatus::OK : SysStatus::Error;
 }
 
+#if !defined(STM32F4)
 void I2C::LoadNBytes(uint32_t cr2)
 {
-#if defined(STM32G0) || defined(STM32F7)
 	const uint32_t n = (_left > NBYTES_MAX) ? NBYTES_MAX : _left;
 	_left -= n;
 	I2Cx->CR2 = cr2 | (n << I2C_CR2_NBYTES_Pos) | (_left ? I2C_CR2_RELOAD : I2C_CR2_AUTOEND);
-#else
-	(void)cr2;
-#endif
 }
 
-void I2C::Process(uint32_t status)
+void I2C::Process(uint32_t isr, State state)
 {
-#if defined(STM32G0) || defined(STM32F7)
-	const uint32_t isr = status;
-
-	// Errors. ARLO: the block has released the bus and is a slave again.
-	// BERR: transfer state undefined -> peripheral reset. (OVR: slave with
-	// NOSTRETCH only, not possible here.)
-	if (isr & (I2C_ISR_ARLO | I2C_ISR_BERR)) {
-		I2Cx->ICR = I2C_ICR_ARLOCF | I2C_ICR_BERRCF;
-		_err = (isr & I2C_ISR_ARLO) ? ERR::ArbLost : ERR::BusError;
-		if (isr & I2C_ISR_BERR) ResetPeriph();
-		Finish();
-		return;
-	}
-	if (isr & I2C_ISR_NACKF) {
-		// With AUTOEND the block sends the STOP itself; only the register
-		// phase of ReadReg (and a RELOAD chunk) needs ours
-		I2Cx->ICR = I2C_ICR_NACKCF;
-		_err      = ERR::Nack;
-		I2Cx->ISR = I2C_ISR_TXE;                   // flush TXDR
-		if (!(I2Cx->CR2 & I2C_CR2_AUTOEND)) I2C_SET_BIT(I2Cx->CR2, I2C_CR2_STOP);
-		_state = State::Stop;
-	}
-
-	switch (_state) {
-	case State::TxReg:
-		if (!(isr & I2C_ISR_TXIS)) break;
-		I2Cx->TXDR = _reg[_reg_idx++];
-		if (_reg_idx < _reg_len) break;
-		if (_read) {
-			_state = State::Restart;
-		} else {
-			_state = State::TxData;
-			if (_mode == Mode::Irq && !_len) I2C_CLEAR_BIT(I2Cx->CR1, I2C_CR1_TXIE);
-			if (_mode == Mode::Dma)                // data by DMA from here on
-				I2C_MODIFY_REG(I2Cx->CR1, I2C_CR1_TXIE, I2C_CR1_TXDMAEN);
+	auto* const i2c = I2Cx;
+	if (isr & (I2C_ISR_ARLO | I2C_ISR_BERR | I2C_ISR_NACKF)) {
+		if (isr & I2C_ISR_ARLO) {
+			i2c->ICR = I2C_ICR_ARLOCF | I2C_ICR_BERRCF | I2C_ICR_NACKCF;
+			_err = ERR::ArbLost;
+			Finish();
+			return;
 		}
-		break;
+		// I2C v2 errata: a spurious controller BERR leaves the transfer running.
+		if (isr & I2C_ISR_BERR) i2c->ICR = I2C_ICR_BERRCF;
+		if (isr & I2C_ISR_NACKF) {
+			i2c->ICR = I2C_ICR_NACKCF;
+			_err = ERR::Nack;
+			i2c->ISR = I2C_ISR_TXE;               // flush TXDR
+			const uint32_t cr2 = i2c->CR2;
+			if (!(cr2 & I2C_CR2_AUTOEND)) {
+#if I2C_USE_ATOMIC
+				I2C_SET_BIT(i2c->CR2, I2C_CR2_STOP);
+#else
+				i2c->CR2 = cr2 | I2C_CR2_STOP;
+#endif
+			}
+			_state = state = State::Stop;
+		}
+	}
 
-	case State::Restart:
-		if (!(isr & I2C_ISR_TC)) break;
+	if (state == State::RxData) {
+		if ((isr & I2C_ISR_RXNE) && _mode != Mode::Dma && _idx < _len)
+			_buf[_idx++] = static_cast<uint8_t>(i2c->RXDR);
+		if (isr & I2C_ISR_TCR) LoadNBytes((static_cast<uint32_t>(_addr) << 1) | I2C_CR2_RD_WRN);
+	} else if (state == State::TxData) {
+		if ((isr & I2C_ISR_TXIS) && _mode != Mode::Dma && _idx < _len)
+			i2c->TXDR = _buf[_idx++];
+		if (isr & I2C_ISR_TCR) LoadNBytes(static_cast<uint32_t>(_addr) << 1);
+	} else if (state == State::TxReg && (isr & I2C_ISR_TXIS)) {
+		i2c->TXDR = _reg[_reg_idx++];
+		if (_reg_idx == _reg_len) {
+			if (_read) {
+				_state = State::Restart;
+			} else {
+				_state = State::TxData;
+				if (_mode == Mode::Dma)
+					I2C_MODIFY_REG(i2c->CR1, I2C_CR1_TXIE, I2C_CR1_TXDMAEN);
+				else if (_mode == Mode::Irq && !_len)
+					I2C_CLEAR_BIT(i2c->CR1, I2C_CR1_TXIE);
+			}
+		}
+	} else if (state == State::Restart && (isr & I2C_ISR_TC)) {
 		_state = State::RxData;
-		I2C_MODIFY_REG(I2Cx->CR1, I2C_CR1_TXIE, (_mode == Mode::Irq ? I2C_CR1_RXIE : _mode == Mode::Dma ? I2C_CR1_RXDMAEN : 0u));
+		I2C_MODIFY_REG(i2c->CR1, I2C_CR1_TXIE, (_mode == Mode::Irq ? I2C_CR1_RXIE : _mode == Mode::Dma ? I2C_CR1_RXDMAEN : 0u));
 		_left = _len;
 		LoadNBytes((static_cast<uint32_t>(_addr) << 1) | I2C_CR2_RD_WRN | I2C_CR2_START);
-		break;
-
-	case State::TxData:
-		if ((isr & I2C_ISR_TXIS) && _mode != Mode::Dma && _idx < _len)
-			I2Cx->TXDR = _buf[_idx++];
-		if (isr & I2C_ISR_TCR) LoadNBytes(static_cast<uint32_t>(_addr) << 1);
-		break;
-
-	case State::RxData:
-		if ((isr & I2C_ISR_RXNE) && _mode != Mode::Dma && _idx < _len)
-			_buf[_idx++] = static_cast<uint8_t>(I2Cx->RXDR);
-		if (isr & I2C_ISR_TCR) LoadNBytes((static_cast<uint32_t>(_addr) << 1) | I2C_CR2_RD_WRN);
-		break;
-
-	default:                                       // Stop: only STOPF below
-		break;
 	}
 
 	if (isr & I2C_ISR_STOPF) {
-		I2Cx->ICR = I2C_ICR_STOPCF;
+		i2c->ICR = I2C_ICR_STOPCF;
 		if (_err == ERR::None && (_reg_idx != _reg_len
 			|| (_mode != Mode::Dma && _idx != _len))) _err = ERR::BusError;
 		Finish();
 	}
+}
 
-#elif defined(STM32F4)
+#else
+void I2C::Process(uint32_t sr1, State state)
+{
 	// v1 IP has no STOPF in master mode: the transfer ends when we request
 	// the STOP. Reception follows RM0090 "Master receiver" for N = 1, 2, >2.
-	const uint32_t sr1 = status;
-
 	if (sr1 & SR1_ERR) {
 		I2Cx->SR1 = ~SR1_ERR;                      // rc_w0
 		_err = (sr1 & I2C_SR1_AF)   ? ERR::Nack     :
@@ -405,7 +412,7 @@ void I2C::Process(uint32_t status)
 
 	const bool rx = _read && _reg_idx == _reg_len; // register (if any) already sent
 
-	switch (_state) {
+	switch (state) {
 	case State::Start:
 		if (!(sr1 & I2C_SR1_SB)) break;
 		I2Cx->DR = (static_cast<uint32_t>(_addr) << 1) | (rx ? 1u : 0u);
@@ -516,8 +523,8 @@ void I2C::Process(uint32_t status)
 	default:
 		break;
 	}
-#endif
 }
+#endif
 
 // Peripheral completion and DMA completion are separate events. When DMA still
 // owns a buffer, keep DmaStop until its own IRQ confirms TC/TE; never spin here.
@@ -534,22 +541,15 @@ void I2C::Finish()
 
 	DMA_Sx& dma = _read ? _dma_rx : _dma_tx;
 	_state = State::DmaStop;
+	const uint32_t flags = dma.GetIRQFlags();
+	if ((flags & DMA_Sx::FLAG_ERRORS) && _err == ERR::None) _err = ERR::DmaError;
 #if defined(STM32F4) || defined(STM32F7)
 	if (_err != ERR::None) dma.RequestStop();
-#endif
-	const uint32_t flags = dma.GetIRQFlags();
-	if (flags & DMA_Sx::FLAG_ERRORS) {
-		if (_err == ERR::None) _err = ERR::DmaError;
-#if defined(STM32F4) || defined(STM32F7)
-		dma.RequestStop();
-#endif
-	}
-#if defined(STM32F4) || defined(STM32F7)
 	// Normal mode clears EN at finite completion. A requested stop also needs
 	// TC (or hardware TE), so an intermediate EN read cannot publish early.
 	if (dma.IsEnabled() || !(flags & (DMA_Sx::FLAG_TC | DMA_LISR_TEIF0))) return;
 #else
-	// A failed G0 transfer is discarded: abort CNDTR is not used. A normal
+	// A failed channel transfer is discarded: abort CNDTR is not used. A normal
 	// STOP waits for the finite DMA's TC, not an assumed last-request delay.
 	if (_err == ERR::None && !(flags & DMA_Sx::FLAG_TC)) return;
 #endif
@@ -560,12 +560,9 @@ void I2C::Complete(bool notify)
 {
 	if (_mode == Mode::Dma) {
 		DMA_Sx& dma = _read ? _dma_rx : _dma_tx;
-		dma.Disable_IRQ(DMA_Sx::IRQ::TE);
-		dma.Disable_IRQ(DMA_Sx::IRQ::TC);
-#if defined(STM32F4) || defined(STM32F7)
-		dma.Disable_IRQ(DMA_Sx::IRQ::DME);
-#else
-		dma.RequestStop(); // G0 finite transfers leave EN set.
+		dma.Disable_IRQ(static_cast<DMA_Sx::IRQ>(DMA_IRQ_MASK));
+#if !defined(STM32F4) && !defined(STM32F7)
+		dma.RequestStop(); // Finite channel transfers leave EN set.
 #endif
 		__DMB();
 		if (_err == ERR::None && dma.GetCount() != 0) _err = ERR::DmaError;
@@ -586,42 +583,20 @@ void I2C::Complete(bool notify)
 	}
 }
 
-void I2C::HandleDmaTxIRQ()
+void I2C::HandleDmaIRQ(DMA_Sx& dma, bool read)
 {
-	if (!I2Cx || _mode != Mode::Dma || _read || _state == State::Idle) return;
-	const uint32_t flags = _dma_tx.GetIRQFlags();
+	const State state = _state;
+	if (state == State::Idle || _mode != Mode::Dma || _read != read) return;
+	const uint32_t flags = dma.GetIRQFlags();
 	if ((flags & DMA_Sx::FLAG_ERRORS) && _err == ERR::None) {
 		_err = ERR::DmaError;
 		ResetPeriph();
 		Finish();
 		return;
 	}
-	if (_state == State::DmaStop) {
+	if (state == State::DmaStop) {
 #if defined(STM32F4) || defined(STM32F7)
-		if (_dma_tx.IsEnabled() || !(flags & (DMA_Sx::FLAG_TC | DMA_LISR_TEIF0))) return;
-#else
-		if (!(flags & DMA_Sx::FLAG_TC) && _err == ERR::None) return;
-#endif
-		Complete(true);
-	} else if (flags & DMA_Sx::FLAG_TC) {
-		// Data left memory; I2C still owes BTF/STOP. Retain TC for Finish().
-		_dma_tx.Disable_IRQ(DMA_Sx::IRQ::TC);
-	}
-}
-
-void I2C::HandleDmaRxIRQ()
-{
-	if (!I2Cx || _mode != Mode::Dma || !_read || _state == State::Idle) return;
-	const uint32_t flags = _dma_rx.GetIRQFlags();
-	if ((flags & DMA_Sx::FLAG_ERRORS) && _err == ERR::None) {
-		_err = ERR::DmaError;
-		ResetPeriph();
-		Finish();
-		return;
-	}
-	if (_state == State::DmaStop) {
-#if defined(STM32F4) || defined(STM32F7)
-		if (_dma_rx.IsEnabled() || !(flags & (DMA_Sx::FLAG_TC | DMA_LISR_TEIF0))) return;
+		if (dma.IsEnabled() || !(flags & (DMA_Sx::FLAG_TC | DMA_LISR_TEIF0))) return;
 #else
 		if (!(flags & DMA_Sx::FLAG_TC) && _err == ERR::None) return;
 #endif
@@ -629,10 +604,12 @@ void I2C::HandleDmaRxIRQ()
 		return;
 	}
 	if (!(flags & DMA_Sx::FLAG_TC)) return;
-	_dma_rx.Disable_IRQ(DMA_Sx::IRQ::TC);
+	// Keep TC for Finish() when the bus phase is still in progress.
+	dma.Disable_IRQ(DMA_Sx::IRQ::TC);
 #if defined(STM32F4)
+	if (!read) return;
 	const uint32_t sr1 = I2Cx->SR1;
-	if (sr1 & SR1_ERR) { Process(sr1); return; }
+	if (sr1 & SR1_ERR) { Process(sr1, state); return; }
 	// LAST NACKed the last byte. For N=1 STOP was already set at ADDR.
 	if (_len > 1) I2C_SET_BIT(I2Cx->CR1, I2C_CR1_STOP);
 	I2C_CLEAR_BIT(I2Cx->CR2, CR2_CTRL);
@@ -643,13 +620,14 @@ void I2C::HandleDmaRxIRQ()
 
 void I2C::HandleIRQ()
 {
-	if (!I2Cx || _state == State::Idle || _state == State::DmaStop || _mode == Mode::Poll) return;
-	Process(StatusReg()); // One snapshot, one bounded FSM step.
+	const State state = _state;
+	if (state == State::Idle || state == State::DmaStop || _mode == Mode::Poll) return;
+	Process(StatusReg(), state);
 }
 
 void I2C::ResetPeriph()
 {
-#if defined(STM32G0) || defined(STM32F7)
+#if !defined(STM32F4)
 	// Disable transfer sources too. Three APB reads meet the PE-low interval;
 	// these are fixed accesses, not a polling loop.
 	I2C_CLEAR_BIT(I2Cx->CR1, I2C_CR1_PE | CR1_IE_ALL | CR1_DMAEN);
@@ -689,8 +667,6 @@ void I2C::DeInit()
 #if defined(STM32F4)
 	I2Cx->CR2 = 0;
 #endif
-	if (_dma_tx.HasSelection()) _dma_tx.Stream_EN(DISABLE);
-	if (_dma_rx.HasSelection()) _dma_rx.Stream_EN(DISABLE);
 	const IRQn_Type none = static_cast<IRQn_Type>(-1);
 	const IRQn_Type irqs[4] = {
 		_instance.irq_ev, _instance.irq_er != _instance.irq_ev ? _instance.irq_er : none,
@@ -709,10 +685,8 @@ void I2C::DeInit()
 	}
 	if (_dma_tx.HasSelection()) _dma_tx.Release();
 	if (_dma_rx.HasSelection()) _dma_rx.Release();
-#if defined(STM32G0)
-	I2C_CLEAR_BIT(SYSCFG->CFGR1, _instance.fmp_bit);
-#elif defined(STM32F7)
-	I2C_CLEAR_BIT(SYSCFG->PMC, _instance.fmp_bit);
+#if !defined(STM32F4)
+	SetFastModePlus(false);
 #endif
 	I2C_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
 	I2C_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);

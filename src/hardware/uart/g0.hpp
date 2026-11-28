@@ -1,5 +1,11 @@
 // Device definitions included inside USART. See the device datasheet for package pinout.
 
+#if defined(LPUART1_BASE) || defined(LPUART2_BASE)
+#define UART_G0_BAUD , UsartBaudRegister
+#else
+#define UART_G0_BAUD
+#endif
+
 // Some G0 devices combine USART2/LPUART2 and USART3..6/LPUART1.
 #if defined(LPUART2_BASE)
 static constexpr IRQn_Type uart2_irq = USART2_LPUART2_IRQn;
@@ -25,7 +31,7 @@ struct _1 {
 
 	};
 	static constexpr Instance instance = { USART1_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR2)), RCC_APBENR2_USART1EN, &System::APB1BusClock, USART1_IRQn, RCC_CCIPR_USART1SEL,
-		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_USART1SEL_Pos, false
+		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_USART1SEL_Pos UART_G0_BAUD
 	};
 
 	struct TX {
@@ -46,11 +52,11 @@ struct _2 {
 	};
 #ifdef RCC_CCIPR_USART2SEL
 	static constexpr Instance instance = { USART2_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART2EN, &System::APB1BusClock, uart2_irq, RCC_CCIPR_USART2SEL,
-		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_USART2SEL_Pos, false
+		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_USART2SEL_Pos UART_G0_BAUD
 	};
 #else
 	static constexpr Instance instance = { USART2_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART2EN, &System::APB1BusClock, uart2_irq, 0,
-		DMA::TX.ch, DMA::RX.ch, 0U, false
+		DMA::TX.ch, DMA::RX.ch, 0U UART_G0_BAUD
 	};
 #endif
 
@@ -73,11 +79,11 @@ struct _3 {
 	};
 #ifdef RCC_CCIPR_USART3SEL
 	static constexpr Instance instance = { USART3_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART3EN, &System::APB1BusClock, uart_shared_irq, RCC_CCIPR_USART3SEL,
-		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_USART3SEL_Pos, false
+		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_USART3SEL_Pos UART_G0_BAUD
 	};
 #else
 	static constexpr Instance instance = { USART3_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART3EN, &System::APB1BusClock, uart_shared_irq, 0,
-		DMA::TX.ch, DMA::RX.ch, 0U, false
+		DMA::TX.ch, DMA::RX.ch, 0U UART_G0_BAUD
 	};
 #endif
 
@@ -102,7 +108,7 @@ struct _4 {
 
 	};
 	static constexpr Instance instance = { USART4_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART4EN, &System::APB1BusClock, uart_shared_irq, 0,
-		DMA::TX.ch, DMA::RX.ch, 0U, false
+		DMA::TX.ch, DMA::RX.ch, 0U UART_G0_BAUD
 	};
 
 	struct TX {
@@ -124,7 +130,7 @@ struct _5 {
 
 	};
 	static constexpr Instance instance = { USART5_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART5EN, &System::APB1BusClock, uart_shared_irq, 0,
-		DMA::TX.ch, DMA::RX.ch, 0U, false
+		DMA::TX.ch, DMA::RX.ch, 0U UART_G0_BAUD
 	};
 
 	struct TX { static constexpr PIN PC12 = { GPIOC_BASE, 12, 3, USART5_BASE }; };
@@ -143,7 +149,7 @@ struct _6 {
 
 	};
 	static constexpr Instance instance = { USART6_BASE, (RCC_BASE + offsetof(RCC_TypeDef, APBENR1)), RCC_APBENR1_USART6EN, &System::APB1BusClock, uart_shared_irq, 0,
-		DMA::TX.ch, DMA::RX.ch, 0U, false
+		DMA::TX.ch, DMA::RX.ch, 0U UART_G0_BAUD
 	};
 
 	struct TX { static constexpr PIN PC0 = { GPIOC_BASE, 0, 4, USART6_BASE }; };
@@ -165,7 +171,7 @@ struct _LP1 {
 	};
 	static constexpr Instance instance = { LPUART1_BASE, RCC_BASE + offsetof(RCC_TypeDef, APBENR1),
 		RCC_APBENR1_LPUART1EN, &System::APB1BusClock, lpuart1_irq, RCC_CCIPR_LPUART1SEL,
-		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_LPUART1SEL_Pos, true };
+		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_LPUART1SEL_Pos, LpuartBaudRegister };
 
 	struct TX {
 		static constexpr PIN PA2 = { GPIOA_BASE,  2,  6, LPUART1_BASE };
@@ -198,7 +204,7 @@ struct _LP2 {
 	};
 	static constexpr Instance instance = { LPUART2_BASE, RCC_BASE + offsetof(RCC_TypeDef, APBENR1),
 		RCC_APBENR1_LPUART2EN, &System::APB1BusClock, USART2_LPUART2_IRQn, RCC_CCIPR_LPUART2SEL,
-		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_LPUART2SEL_Pos, true };
+		DMA::TX.ch, DMA::RX.ch, RCC_CCIPR_LPUART2SEL_Pos, LpuartBaudRegister };
 
 	struct TX {
 		static constexpr PIN PB6 = { GPIOB_BASE,  6, 10, LPUART2_BASE };
@@ -220,3 +226,5 @@ struct _LP2 {
 	};
 };
 #endif
+
+#undef UART_G0_BAUD

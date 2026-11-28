@@ -1,6 +1,6 @@
 /**
  * @file i2c_timing_utility.hpp
- * @brief Compile-time TIMINGR calculation for STM32 I2C v2 (F7/G0).
+ * @brief Compile-time TIMINGR calculation for STM32 I2C v2 (F7/G0/G4/L0).
  *
  * Adapted from STMicroelectronics i2c_timing_utility.c (MCD Application Team).
  *

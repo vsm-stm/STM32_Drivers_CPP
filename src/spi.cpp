@@ -96,10 +96,10 @@ SysStatus SPI::StartDMA(const void* tx, void* rx, uint32_t len, FunctionalState 
 	PrepareTransfer(tx, rx, len, Mode::Dma, ss);
 	if (tx_dma)
 		_dma_tx.PrepareTransfer(reinterpret_cast<uint32_t>(tx ? tx : &spi_dummy_word),
-			len, tx ? minc : DISABLE, 0U);
+			len, tx ? minc : DISABLE, DMA_TRANSFER_IRQ_MASK);
 	if (rx_dma)
 		_dma_rx.PrepareTransfer(reinterpret_cast<uint32_t>(rx ? rx : &spi_discard_word),
-			len, rx ? ENABLE : DISABLE, 0U);
+			len, rx ? ENABLE : DISABLE, DMA_TRANSFER_IRQ_MASK);
 
 #if defined(STM32F7)
 	if (_cache_policy == System::CachePolicy::Cacheable) {
@@ -109,8 +109,6 @@ SysStatus SPI::StartDMA(const void* tx, void* rx, uint32_t len, FunctionalState 
 	}
 	// Flash dummy and CPU-unread discard storage need no cache handover.
 #endif
-	// DMA IRQ sources remain configured by SetUpDMA throughout successful reuse.
-
 	uint32_t sources = SPI_CR2_ERRIE;
 	if (rx_dma) sources |= SPI_CR2_RXDMAEN;
 	else if (_rx_remaining) sources |= SPI_CR2_RXNEIE;
@@ -244,15 +242,17 @@ SysStatus SPI::Process()
 {
 	const SysStatus status = _status;
 	if (status != SysStatus::Busy) return status;
-	uint32_t remaining = FifoFrames();
 	uint32_t sr = SPIx->SR;
-	const uint32_t errors = ReadErrors(sr, remaining);
-	if (errors) _errors = _errors | errors;
-	if (_errors && !_nss_ended) StopTransfer(); // NSS already stopped the transfer.
-#if !defined(STM32F4) && !defined(STM32F7)
-	// Channel DMA has no stop TC. At NSS the last request must already be serviced.
-	// Error aborts discard the packet and never use a potentially invalid CNDTR.
+	if (sr & SPI_ERRORS) {
+		uint32_t remaining = FifoFrames();
+		const uint32_t errors = ReadErrors(sr, remaining);
+		if (errors) _errors = _errors | errors;
+	}
 	if (_errors || _nss_ended) {
+		if (!_nss_ended) StopTransfer(); // NSS already stopped the transfer.
+#if !defined(STM32F4) && !defined(STM32F7)
+		// Channel DMA has no stop TC. At NSS the last request must already be serviced.
+		// Error aborts discard the packet and never use a potentially invalid CNDTR.
 		if (_dma_pending & SPI_CR2_TXDMAEN) {
 			if (_dma_tx.IsEnabled()) return SysStatus::Busy;
 			if (_dma_tx.GetErrorFlags()) _errors = _errors | static_cast<uint32_t>(Error::DmaTx);
@@ -267,17 +267,17 @@ SysStatus SPI::Process()
 			_dma_rx.ClearFlags();
 			_dma_pending = _dma_pending & ~SPI_CR2_RXDMAEN;
 		}
-	}
 #endif
+	}
+	if (_dma_pending) return SysStatus::Busy;
 	if (_errors) {
-		if (_dma_pending) return SysStatus::Busy;
 		Finish(SysStatus::Error);
 		return _status;
 	}
 	if (Master_slave == Master_sel::Slave) {
-		if (!_nss_ended || _dma_pending) return SysStatus::Busy;
+		if (!_nss_ended) return SysStatus::Busy;
 	} else {
-		if (_tx_remaining || _rx_remaining || _dma_pending) return SysStatus::Busy;
+		if (_tx_remaining || _rx_remaining) return SysStatus::Busy;
 		// DMA IRQ may have finished after the initial snapshot; sample the wire now.
 		sr = SPIx->SR;
 #if defined(SPI_CR1_DFF)
@@ -430,50 +430,42 @@ void SPI::HandleDmaRxIRQ()
 	if (complete) OnDmaRxComplete();
 }
 
+// Acquire and register one direction without changing a shared vector's state.
+static bool AcquireSpiDma(DMA_Sx& dma, IIRQHandler& handler, const DMA_Sx::StreamSettings& settings)
+{
+	if (!dma.HasSelection()) return true;
+	if (dma.SetUp(settings) != SysInitStatus::InitOK) return false;
+	const IRQn_Type irq = dma.GetIRQn();
+	const bool enabled = NVIC_GetEnableIRQ(irq) != 0;
+	NVIC_DisableIRQ(irq);
+	const bool ok = IRQ_Registry::Register(irq, &handler) == SysInitStatus::InitOK;
+	if (enabled) NVIC_EnableIRQ(irq);
+	if (!ok) dma.Release();
+	return ok;
+}
+
 SysInitStatus SPI::SetUpDMA()
 {
-	DMA_Sx* const tx = _dma_tx.HasSelection() ? &_dma_tx : nullptr;
-	DMA_Sx* const rx = _dma_rx.HasSelection() ? &_dma_rx : nullptr;
-	if (!tx && !rx) return SysInitStatus::InitOK;
 	DMA_Sx::StreamSettings cfg;
 	cfg.data_size = _half_word ? DMA_Sx::SIZE::Half_Word : DMA_Sx::SIZE::Byte;
 	cfg.minc = true;
 	cfg.per_address = reinterpret_cast<uint32_t>(&SPIx->DR);
-	if (tx) {
-		cfg.direction = DMA_Sx::DIR::To_Per;
-		if (tx->SetUp(cfg) != SysInitStatus::InitOK) return SysInitStatus::InitError;
-	}
-	if (rx) {
-		cfg.direction = DMA_Sx::DIR::From_Per;
-		if (rx->SetUp(cfg) != SysInitStatus::InitOK) {
-			if (tx) tx->Release();
-			return SysInitStatus::InitError;
+	cfg.direction = DMA_Sx::DIR::To_Per;
+	if (!AcquireSpiDma(_dma_tx, _dma_tx_irq, cfg)) return SysInitStatus::InitError;
+	cfg.direction = DMA_Sx::DIR::From_Per;
+	if (!AcquireSpiDma(_dma_rx, _dma_rx_irq, cfg)) {
+		if (_dma_tx.HasSelection()) {
+			const IRQn_Type irq = _dma_tx.GetIRQn();
+			const bool enabled = NVIC_GetEnableIRQ(irq) != 0;
+			NVIC_DisableIRQ(irq);
+			IRQ_Registry::Unregister(irq, &_dma_tx_irq);
+			if (enabled) NVIC_EnableIRQ(irq);
+			_dma_tx.Release();
 		}
+		return SysInitStatus::InitError;
 	}
-	const IRQn_Type no_irq = static_cast<IRQn_Type>(-1);
-	const IRQn_Type irqs[2] = {tx ? tx->GetIRQn() : no_irq, rx ? rx->GetIRQn() : no_irq};
-	IIRQHandler* const handlers[2] = {&_dma_tx_irq, &_dma_rx_irq};
-	bool enabled[2]{};
-	for (unsigned i = 0; i < 2; ++i) {
-		if (irqs[i] == no_irq) continue;
-		enabled[i] = NVIC_GetEnableIRQ(irqs[i]) != 0;
-		NVIC_DisableIRQ(irqs[i]);
-		if (IRQ_Registry::Register(irqs[i], handlers[i]) != SysInitStatus::InitOK) {
-			if (enabled[i]) NVIC_EnableIRQ(irqs[i]);
-			for (unsigned j = 0; j < i; ++j) {
-				if (irqs[j] == no_irq) continue;
-				IRQ_Registry::Unregister(irqs[j], handlers[j]);
-				if (enabled[j]) NVIC_EnableIRQ(irqs[j]);
-			}
-			if (tx) tx->Release();
-			if (rx) rx->Release();
-			return SysInitStatus::InitError;
-		}
-	}
-	DMA_Sx* channels[2] = {tx, rx};
-	for (DMA_Sx* dma : channels) {
-		if (dma) dma->Enable_IRQ(static_cast<DMA_Sx::IRQ>(static_cast<uint32_t>(DMA_Sx::IRQ::TC) | DMA_ERROR_IRQ_MASK));
-	}
+	if (_dma_tx.HasSelection()) NVIC_EnableIRQ(_dma_tx.GetIRQn());
+	if (_dma_rx.HasSelection()) NVIC_EnableIRQ(_dma_rx.GetIRQn());
 	return SysInitStatus::InitOK;
 }
 

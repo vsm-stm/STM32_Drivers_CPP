@@ -70,7 +70,7 @@ and numeric limits: [Filters.md](Filters.md).
 - **Interrupts.** Peripheral and DMA handlers are registered separately; no handler waits for hardware. SPI still finishes asynchronous transfers through `Process()` in the main loop.
 - **`*_USE_ATOMIC`.** `UART_USE_ATOMIC`, `SPI_USE_ATOMIC`, `ADC_USE_ATOMIC`, `TIM_USE_ATOMIC`, `I2C_USE_ATOMIC`, `DAC_USE_ATOMIC`, `DMA_USE_ATOMIC` and `EXTI_USE_ATOMIC` are set in their headers. All default to **0** (plain read-modify-write); 1 selects ST `ATOMIC_*` macros. Rebuild drivers and application after a change. Atomic single updates do not serialize a whole transfer or buffer handover. There is no CMake option.
 - **DMA flags.** `GetIRQFlags()` returns HT/TC/errors in one ISR read; decode with `FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (FEIF is excluded in direct mode).
-- **I2C.** Constructor-bound DMA, inherited callbacks, one-time setup and `DeInit()`; bus recovery is application code. Timing is computed at compile time: `SetUp<clocks, I2C::SPEED::FAST>()` takes the same `ClockSystem::Config` as RCC; before touching hardware it checks `System::APB1BusClock`. See [I2C.md](I2C.md).
+- **I2C (F4/F7/G0/G4/L0).** L0 reads are limited to 255 bytes. Fast-mode Plus is available on supported I2C v2 hardware. Constructor-bound DMA, inherited callbacks, one-time setup and `DeInit()`; bus recovery is application code. Timing is computed at compile time: `SetUp<clocks, I2C::SPEED::FAST>()` takes the same `ClockSystem::Config` as RCC; before touching hardware it checks `System::APB1BusClock`. See [I2C.md](I2C.md).
 
 ## Integration and build
 
@@ -993,7 +993,7 @@ system.hpp
 - **Прерывания.** Обработчики периферии и DMA регистрируются раздельно; ни один не ждёт аппаратуру. SPI по-прежнему завершает асинхронный обмен через `Process()` в основном цикле.
 - **`*_USE_ATOMIC`.** `UART_USE_ATOMIC`, `SPI_USE_ATOMIC`, `ADC_USE_ATOMIC`, `TIM_USE_ATOMIC`, `I2C_USE_ATOMIC`, `DAC_USE_ATOMIC`, `DMA_USE_ATOMIC` и `EXTI_USE_ATOMIC` задаются в своих заголовках. По умолчанию **0** (обычное «прочитать-изменить-записать»); 1 — макросы ST `ATOMIC_*`. После изменения пересоберите драйверы и приложение. Атомарность отдельных операций не согласует целую передачу и владение буфером. Настройки CMake нет.
 - **Флаги DMA.** `GetIRQFlags()` возвращает HT/TC/ошибки одним чтением ISR; разбор — `FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (FEIF в direct mode исключён).
-- **I2C.** DMA из конструктора, callback через наследование, однократная настройка и `DeInit()`; восстановление шины — код приложения. Тайминги считаются при компиляции: `SetUp<clocks, I2C::SPEED::FAST>()` получает ту же `ClockSystem::Config`, что и RCC; перед настройкой аппаратуры сверяется `System::APB1BusClock`. Поиск во время работы и массив на 2560 байт удалены. См. [I2C.md](I2C.md).
+- **I2C (F4/F7/G0/G4/L0).** На L0 чтение ограничено 255 байтами. Fast-mode Plus доступен на поддерживающих его МК с I2C v2. DMA из конструктора, callback через наследование, однократная настройка и `DeInit()`; восстановление шины — код приложения. Тайминги считаются при компиляции: `SetUp<clocks, I2C::SPEED::FAST>()` получает ту же `ClockSystem::Config`, что и RCC; перед настройкой аппаратуры сверяется `System::APB1BusClock`. Поиск во время работы и массив на 2560 байт удалены. См. [I2C.md](I2C.md).
 
 C++20-библиотека поверх CMSIS для семейств **STM32G0**, **STM32F4** и **STM32F7**.
 
