@@ -826,7 +826,7 @@ if (ws.SetUp(800000, nullptr, 80) == SysInitStatus::InitOK
 
 **Files:** `src/rtc.hpp`, `src/rtc.cpp` · **Details:** [RTC.md](RTC.md)
 
-`RTC_cl` is an object for F4/F7/G0. Override `OnWakeup`, `OnAlarmA`, `OnAlarmB` and `OnTimestamp(const Timestamp&)` in a subclass. Configure from `main` after System/RCC; callbacks never wait or change registrations.
+`RTC_cl` supports F4/F7/G0/L0/G4. Override `OnWakeup`, `OnAlarmA`, `OnAlarmB` and `OnTimestamp(const Timestamp&)` in a subclass. Configure from `main` after System/RCC; callbacks never wait or change registrations.
 
 ```cpp
 class Clock : public RTC_cl {
@@ -837,7 +837,7 @@ static Clock clock;
 if (clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255) == SysInitStatus::InitOK) {   // 1 Hz calendar
     // Set the calendar only when the application really changes the time:
     // clock.SetTime({14, 25, 0});
-    // clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+    // clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
     clock.EnableWakeUpTimer(1);   // (1 + 1) / 1 Hz = 2 seconds
 }
 RTC_cl::RtcTime time;
@@ -848,7 +848,7 @@ clock.GetDateTime(time, date);   // TR then DR: coherent pair, shadow lock relea
 - **Same source after reset** → calendar and dividers are kept (RSF resynchronized).
 - **Different source** → ⚠ the backup domain is reset: **time and backup registers are lost**.
 - A repeated `SetUp()` is an error until `DeInit()`. LSE waits up to 5000 ms, other flags 1000 ms; busy calibration returns `Busy` immediately.
-- Dividers 127/255 turn LSE 32768 Hz into 1 Hz; for nominal LSI 32000 Hz use 127/249 (the old default arguments LSI,127,255 remain and need adjusting for LSI). HSE and its divider are prepared by the caller (G0 uses HSE/32).
+- Use 127/255 for LSE 32768 Hz, 127/249 for nominal LSI 32000 Hz and 124/295 for L0 LSI 37000 Hz. The caller starts HSE and configures the divider on F4/F7/L0. G0/G4 use HSE/32.
 - Setters validate decimal or BCD fields. Alarms use `AlarmConfig` with `Care`/`Ignore` fields (`day` = day of month). WakeUp clocks: /16, /8, /4, /2, ck_spre and 17-bit ck_spre (code 110). Timestamp is read before clearing TSF and has no year. RTC_TS/CALIB pins are prepared by the application.
 - `DeInit()` stops its own events and removes only its registrations; the calendar keeps running.
 
@@ -1793,7 +1793,7 @@ if (ws.SetUp(800000, nullptr, 80) == SysInitStatus::InitOK
 
 **Файлы:** `src/rtc.hpp`, `src/rtc.cpp` · **Подробнее:** [RTC.md](RTC.md)
 
-`RTC_cl` — объект для F4/F7/G0. Переопределите `OnWakeup`, `OnAlarmA`, `OnAlarmB` и `OnTimestamp(const Timestamp&)` в наследнике. Настраивайте из `main` после System/RCC; callback ничего не ждут и не меняют регистрации.
+`RTC_cl` поддерживает F4/F7/G0/L0/G4. Переопределите `OnWakeup`, `OnAlarmA`, `OnAlarmB` и `OnTimestamp(const Timestamp&)` в наследнике. Настраивайте из `main` после System/RCC; callback ничего не ждут и не меняют регистрации.
 
 ```cpp
 class Clock : public RTC_cl {
@@ -1804,7 +1804,7 @@ static Clock clock;
 if (clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255) == SysInitStatus::InitOK) {   // календарь 1 Гц
     // Устанавливайте календарь, только когда приложение действительно меняет время:
     // clock.SetTime({14, 25, 0});
-    // clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+    // clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
     clock.EnableWakeUpTimer(1);   // (1 + 1) / 1 Гц = 2 секунды
 }
 RTC_cl::RtcTime time;
@@ -1815,7 +1815,7 @@ clock.GetDateTime(time, date);   // TR, затем DR: согласованна�
 - **Тот же источник после сброса** → календарь и делители сохраняются (RSF синхронизируется заново).
 - **Другой источник** → ⚠ сбрасывается backup-домен: **время и backup-регистры теряются**.
 - Повторный `SetUp()` — ошибка до `DeInit()`. LSE ждём до 5000 мс, остальные флаги — до 1000 мс; занятая калибровка сразу возвращает `Busy`.
-- Делители 127/255 превращают LSE 32768 Гц в 1 Гц; для номинального LSI 32000 Гц используйте 127/249 (старые аргументы по умолчанию LSI,127,255 сохранены и для LSI требуют корректировки). HSE и его делитель готовит вызывающий код (на G0 — HSE/32).
+- Для LSE 32768 Гц используйте делители 127/255, для номинального LSI 32000 Гц — 127/249, для LSI 37000 Гц на L0 — 124/295. Вызывающий код запускает HSE и настраивает его делитель на F4/F7/L0. На G0/G4 используется HSE/32.
 - Установка времени/даты проверяет десятичные или BCD-поля. Будильники используют `AlarmConfig` с полями `Care`/`Ignore` (`day` — число месяца). Источники таймера пробуждения: /16, /8, /4, /2, ck_spre и 17-битный ck_spre (код 110). Timestamp читается до сброса TSF и не содержит года. Выводы RTC_TS/CALIB готовит приложение.
 - `DeInit()` останавливает свои события и удаляет только свои регистрации; календарь продолжает идти.
 

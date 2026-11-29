@@ -6,14 +6,35 @@ RTC_cl* RTC_cl::_owner = nullptr;
 namespace {
 constexpr uint32_t timeout_ms = 1000;
 constexpr uint32_t all_irqs = RTC_CR_ALRAIE | RTC_CR_ALRBIE | RTC_CR_WUTIE | RTC_CR_TSIE;
-#if defined(STM32G0)
+// RTC v2 events are shifted down to the RTC v3 SR/MISR/SCR bit positions.
+constexpr uint32_t alarm_a_flag = 1u << 0, alarm_b_flag = 1u << 1;
+constexpr uint32_t wake_flag = 1u << 2, timestamp_flag = 1u << 3, overflow_flag = 1u << 4;
+constexpr uint32_t alarm_flags = alarm_a_flag | alarm_b_flag;
+constexpr uint32_t event_mask = alarm_flags | wake_flag | timestamp_flag;
+
+#if defined(STM32L0)
+#define RTC_BACKUP_CONTROL RCC->CSR
+constexpr uint32_t rtc_select = RCC_CSR_RTCSEL, rtc_enable = RCC_CSR_RTCEN, rtc_reset = RCC_CSR_RTCRST;
+constexpr uint32_t lse_on = RCC_CSR_LSEON, lse_ready = RCC_CSR_LSERDY;
+constexpr uint32_t lse_settings = RCC_CSR_LSEBYP | RCC_CSR_LSEDRV;
+#else
+#define RTC_BACKUP_CONTROL RCC->BDCR
+constexpr uint32_t rtc_select = RCC_BDCR_RTCSEL, rtc_enable = RCC_BDCR_RTCEN, rtc_reset = RCC_BDCR_BDRST;
+constexpr uint32_t lse_on = RCC_BDCR_LSEON, lse_ready = RCC_BDCR_LSERDY;
+constexpr uint32_t lse_settings = RCC_BDCR_LSEBYP
+#ifdef RCC_BDCR_LSEDRV
+	| RCC_BDCR_LSEDRV
+#endif
+	;
+#endif
+
+#if defined(STM32G0) || defined(STM32G4)
 #define RTC_STATE RTC->ICSR
 constexpr uint32_t init_bit = RTC_ICSR_INIT, init_ready = RTC_ICSR_INITF;
 constexpr uint32_t synced = RTC_ICSR_RSF, initialized = RTC_ICSR_INITS;
 constexpr uint32_t alarm_a_ready = RTC_ICSR_ALRAWF, alarm_b_ready = RTC_ICSR_ALRBWF;
 constexpr uint32_t wake_ready = RTC_ICSR_WUTWF, recal_pending = RTC_ICSR_RECALPF;
-constexpr IRQn_Type vectors[] = {RTC_TAMP_IRQn};
-// G0 ICSR has no event flags: those use SR/SCR instead.
+// ICSR has no event flags: those use SR/SCR instead.
 constexpr uint32_t state_w0c = RTC_ICSR_RSF;
 #else
 #define RTC_STATE RTC->ISR
@@ -21,11 +42,13 @@ constexpr uint32_t init_bit = RTC_ISR_INIT, init_ready = RTC_ISR_INITF;
 constexpr uint32_t synced = RTC_ISR_RSF, initialized = RTC_ISR_INITS;
 constexpr uint32_t alarm_a_ready = RTC_ISR_ALRAWF, alarm_b_ready = RTC_ISR_ALRBWF;
 constexpr uint32_t wake_ready = RTC_ISR_WUTWF, recal_pending = RTC_ISR_RECALPF;
-constexpr IRQn_Type vectors[] = {RTC_Alarm_IRQn, RTC_WKUP_IRQn, TAMP_STAMP_IRQn};
 // Write ones to other rc_w0 flags, including TAMP flags, to preserve events
 // arriving after the status read. Only INIT is an ordinary control bit here.
 constexpr uint32_t state_w0c = RTC_ISR_RSF | RTC_ISR_ALRAF | RTC_ISR_ALRBF
-	| RTC_ISR_WUTF | RTC_ISR_TSF | RTC_ISR_TSOVF | RTC_ISR_TAMP1F
+	| RTC_ISR_WUTF | RTC_ISR_TSF | RTC_ISR_TSOVF
+#ifdef RTC_ISR_TAMP1F
+	| RTC_ISR_TAMP1F
+#endif
 #ifdef RTC_ISR_TAMP2F
 	| RTC_ISR_TAMP2F
 #endif
@@ -38,12 +61,42 @@ constexpr uint32_t state_w0c = RTC_ISR_RSF | RTC_ISR_ALRAF | RTC_ISR_ALRBF
 	;
 #endif
 
+#if defined(STM32G0)
+constexpr IRQn_Type vectors[] = {RTC_TAMP_IRQn};
+#else
+#if defined(STM32G4)
+#define RTC_EXTI_MASK EXTI->IMR1
+#define RTC_EXTI_RISING EXTI->RTSR1
+#define RTC_EXTI_FALLING EXTI->FTSR1
+#define RTC_EXTI_PENDING EXTI->PR1
+constexpr IRQn_Type vectors[] = {RTC_Alarm_IRQn, RTC_WKUP_IRQn, RTC_TAMP_LSECSS_IRQn};
+#else
+#define RTC_EXTI_MASK EXTI->IMR
+#define RTC_EXTI_RISING EXTI->RTSR
+#define RTC_EXTI_FALLING EXTI->FTSR
+#define RTC_EXTI_PENDING EXTI->PR
+#if defined(STM32L0)
+constexpr IRQn_Type vectors[] = {RTC_IRQn};
+#else
+constexpr IRQn_Type vectors[] = {RTC_Alarm_IRQn, RTC_WKUP_IRQn, TAMP_STAMP_IRQn};
+#endif
+#endif
+// Indexed by the Alarm, Wakeup and Timestamp routes in IRQ_en().
+constexpr uint32_t rtc_lines[] = {
+#if defined(STM32L0) || defined(STM32G4)
+	1u << 17, 1u << 20, 1u << 19
+#else
+	1u << 17, 1u << 22, 1u << 21
+#endif
+};
+#endif
+
 uint32_t event_flags()
 {
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 	return RTC->SR;
 #else
-	return (RTC->ISR >> RTC_ISR_ALRAF_Pos) & 0x1Fu;
+	return (RTC->ISR >> RTC_ISR_ALRAF_Pos) & (event_mask | overflow_flag);
 #endif
 }
 
@@ -71,10 +124,10 @@ SysInitStatus RTC_cl::SetUp(CLK_Source source, uint32_t prediv_a, uint32_t predi
 	if (_owner || prediv_a > 127 || prediv_s > 32767
 		|| (source != CLK_Source::LSE && source != CLK_Source::LSI && source != CLK_Source::HSE))
 		return SysInitStatus::InitError;
-	// HSE is not started here. F4/F7 also need a caller-configured RTCPRE.
+	// The caller starts HSE and selects RTCPRE where the divider is programmable.
 	if (source == CLK_Source::HSE) {
 		if (!(RCC->CR & RCC_CR_HSERDY)) return SysInitStatus::InitError;
-#if !defined(STM32G0)
+#if defined(STM32F4) || defined(STM32F7)
 		if (((RCC->CFGR & RCC_CFGR_RTCPRE) >> RCC_CFGR_RTCPRE_Pos) < 2)
 			return SysInitStatus::InitError;
 #endif
@@ -82,47 +135,49 @@ SysInitStatus RTC_cl::SetUp(CLK_Source source, uint32_t prediv_a, uint32_t predi
 #if defined(STM32G0)
 	RCC->APBENR1 |= RCC_APBENR1_PWREN | RCC_APBENR1_RTCAPBEN;
 	(void)RCC->APBENR1;
-	PWR->CR1 |= PWR_CR1_DBP;
-	if (!System::WaitBits(PWR->CR1, PWR_CR1_DBP, PWR_CR1_DBP, timeout_ms))
-		return SysInitStatus::InitError;
-#elif defined(STM32F7)
-	RCC->APB1ENR |= RCC_APB1ENR_PWREN;
-	(void)RCC->APB1ENR;
-	PWR->CR1 |= PWR_CR1_DBP;
-	if (!System::WaitBits(PWR->CR1, PWR_CR1_DBP, PWR_CR1_DBP, timeout_ms))
-		return SysInitStatus::InitError;
+#elif defined(STM32G4)
+	RCC->APB1ENR1 |= RCC_APB1ENR1_PWREN | RCC_APB1ENR1_RTCAPBEN;
+	(void)RCC->APB1ENR1;
 #else
 	RCC->APB1ENR |= RCC_APB1ENR_PWREN;
 	(void)RCC->APB1ENR;
-	PWR->CR |= PWR_CR_DBP;
-	if (!System::WaitBits(PWR->CR, PWR_CR_DBP, PWR_CR_DBP, timeout_ms))
-		return SysInitStatus::InitError;
 #endif
+#if defined(STM32F4) || defined(STM32L0)
+	auto& power_control = PWR->CR;
+	constexpr uint32_t dbp = PWR_CR_DBP;
+#else
+	auto& power_control = PWR->CR1;
+	constexpr uint32_t dbp = PWR_CR1_DBP;
+#endif
+	power_control |= dbp;
+	if (!System::WaitBits(power_control, dbp, dbp, timeout_ms)) return SysInitStatus::InitError;
+
 	const uint32_t selection = static_cast<uint32_t>(source);
-	const uint32_t previous = RCC->BDCR & RCC_BDCR_RTCSEL;
+	auto& backup_control = RTC_BACKUP_CONTROL;
+	const uint32_t previous = backup_control & rtc_select;
 	if (previous && previous != selection) {
 		// Explicit policy: a changed source discards retained calendar/backup data.
 		// Retain board-selected LSE electrical settings if LSE will be restarted.
-		const uint32_t lse_config = RCC->BDCR & (RCC_BDCR_LSEBYP
-#ifdef RCC_BDCR_LSEDRV
-			| RCC_BDCR_LSEDRV
-#endif
-			);
-		RCC->BDCR |= RCC_BDCR_BDRST;
-		RCC->BDCR &= ~RCC_BDCR_BDRST;
-		if (source == CLK_Source::LSE) RCC->BDCR |= lse_config;
+		const uint32_t lse_config = backup_control & lse_settings;
+		backup_control |= rtc_reset;
+		backup_control &= ~rtc_reset;
+		if (source == CLK_Source::LSE) backup_control |= lse_config;
 	}
 	if (source == CLK_Source::LSE) {
-		RCC->BDCR |= RCC_BDCR_LSEON;
-		if (!System::WaitBits(RCC->BDCR, RCC_BDCR_LSERDY, RCC_BDCR_LSERDY,
+		backup_control |= lse_on;
+		if (!System::WaitBits(backup_control, lse_ready, lse_ready,
 				LSE_STARTUP_TIMEOUT)) return SysInitStatus::InitError;
 	} else if (source == CLK_Source::LSI) {
 		RCC->CSR |= RCC_CSR_LSION;
 		if (!System::WaitBits(RCC->CSR, RCC_CSR_LSIRDY, RCC_CSR_LSIRDY, timeout_ms))
 			return SysInitStatus::InitError;
 	}
-	const bool retained = (RCC->BDCR & RCC_BDCR_RTCEN) && (RTC_STATE & initialized);
-	RCC->BDCR = (RCC->BDCR & ~RCC_BDCR_RTCSEL) | selection | RCC_BDCR_RTCEN;
+	const bool retained = (backup_control & rtc_enable) && (RTC_STATE & initialized);
+	// The API reads 24-hour shadow registers. Reject an incompatible retained
+	// configuration before disabling any of its event sources.
+	if (retained && (RTC->CR & (RTC_CR_FMT | RTC_CR_BYPSHAD)))
+		return SysInitStatus::InitError;
+	backup_control = (backup_control & ~rtc_select) | selection | rtc_enable;
 	// Mask retained event sources before any wait; their previous owner is gone.
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(all_irqs | RTC_CR_ALRAE | RTC_CR_ALRBE | RTC_CR_WUTE | RTC_CR_TSE);
@@ -135,16 +190,13 @@ SysInitStatus RTC_cl::SetUp(CLK_Source source, uint32_t prediv_a, uint32_t predi
 		RTC->PRER = (prediv_a << RTC_PRER_PREDIV_A_Pos) | prediv_s;
 		if (!ExitInit()) return SysInitStatus::InitError;
 	} else {
-		// The API reads 24-hour shadow registers; do not silently reinterpret
-		// a retained 12-hour/bypass configuration from another implementation.
-		if (RTC->CR & (RTC_CR_FMT | RTC_CR_BYPSHAD)) return SysInitStatus::InitError;
 		WriteProtection(DISABLE);
 		const bool ready = Sync();
 		WriteProtection(ENABLE);
 		if (!ready) return SysInitStatus::InitError;
 	}
 	WriteProtection(DISABLE);
-	ClearFlags(0x1Fu);
+	ClearFlags(event_mask | overflow_flag);
 	WriteProtection(ENABLE);
 	_owner = this;
 	return SysInitStatus::InitOK;
@@ -176,7 +228,7 @@ bool RTC_cl::ExitInit()
 
 void RTC_cl::ClearFlags(uint32_t flags)
 {
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 	RTC->SCR = flags;
 #else
 	RTC->ISR = (state_w0c & ~(flags << RTC_ISR_ALRAF_Pos)) | (RTC->ISR & RTC_ISR_INIT);
@@ -253,14 +305,15 @@ RTC_cl::RtcDate RTC_cl::GetDate() const { return DecodeDate(RTC->DR); }
 SysStatus RTC_cl::EnableWakeUpTimer(uint32_t counter, uint8_t clock_div)
 {
 	if (_owner != this) return SysStatus::NotInit;
-	if (counter > 65535 || (clock_div > 4 && clock_div != 6)) return SysStatus::Error;
+	if (counter > 65535 || (clock_div > 4 && clock_div != 6) || (counter == 0 && clock_div == 0b011))
+		return SysStatus::Error;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(RTC_CR_WUTE | RTC_CR_WUTIE);
 	const bool ready = System::WaitBits(RTC_STATE, wake_ready, wake_ready, timeout_ms);
 	if (ready) {
 		RTC->WUTR = counter;
 		RTC->CR = (RTC->CR & ~RTC_CR_WUCKSEL) | (uint32_t(clock_div) << RTC_CR_WUCKSEL_Pos);
-		ClearFlags(1u << 2);
+		ClearFlags(wake_flag);
 	}
 	WriteProtection(ENABLE);
 	if (!ready) return SysStatus::Timeout;
@@ -276,7 +329,7 @@ SysStatus RTC_cl::DisableWakeUpTimer()
 	if (_owner != this) return SysStatus::NotInit;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(RTC_CR_WUTE | RTC_CR_WUTIE);
-	ClearFlags(1u << 2);
+	ClearFlags(wake_flag);
 	WriteProtection(ENABLE);
 	return SysStatus::OK;
 }
@@ -290,7 +343,7 @@ SysStatus RTC_cl::Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig&
 		return SysStatus::Error;
 	const uint32_t arm = alarm_b ? RTC_CR_ALRBE : RTC_CR_ALRAE;
 	const uint32_t irq = alarm_b ? RTC_CR_ALRBIE : RTC_CR_ALRAIE;
-	const uint32_t flag = alarm_b ? 2u : 1u;
+	const uint32_t flag = alarm_b ? alarm_b_flag : alarm_a_flag;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(arm | irq);
 	const uint32_t writable = alarm_b ? alarm_b_ready : alarm_a_ready;
@@ -327,7 +380,7 @@ SysStatus RTC_cl::EnableTimestamp(FunctionalState enable, TimestampEdge edge)
 	if (edge != TimestampEdge::Rising && edge != TimestampEdge::Falling) return SysStatus::Error;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(RTC_CR_TSE | RTC_CR_TSIE);
-	ClearFlags((1u << 3) | (1u << 4));
+	ClearFlags(timestamp_flag | overflow_flag);
 	RTC->CR = (RTC->CR & ~RTC_CR_TSEDGE) | static_cast<uint32_t>(edge);
 	WriteProtection(ENABLE);
 	if (!enable) return SysStatus::OK;
@@ -338,21 +391,24 @@ SysStatus RTC_cl::EnableTimestamp(FunctionalState enable, TimestampEdge edge)
 	return SysStatus::OK;
 }
 
-RTC_cl::Timestamp RTC_cl::ReadTimestamp(uint32_t flags)
+RTC_cl::Timestamp RTC_cl::ConsumeTimestamp()
 {
 	const uint32_t tr = RTC->TSTR;
 	const uint32_t dr = RTC->TSDR;
 	const uint32_t ss = RTC->TSSSR;
-	return {DecodeTime(tr), DecodeDate(dr), ss, (flags & (1u << 4)) != 0};
+	// Clearing TSF releases the capture. Check TSOVF afterwards so an edge
+	// that arrived while reading the snapshot is included in this report.
+	ClearFlags(timestamp_flag);
+	const bool overflow = (event_flags() & overflow_flag) != 0;
+	if (overflow) ClearFlags(overflow_flag);
+	return {DecodeTime(tr), DecodeDate(dr), ss, overflow};
 }
 
 SysStatus RTC_cl::GetTimestamp(Timestamp& stamp)
 {
 	if (_owner != this) return SysStatus::NotInit;
-	const uint32_t flags = event_flags();
-	if (!(flags & (1u << 3))) return SysStatus::Busy;
-	stamp = ReadTimestamp(flags);
-	ClearFlags((1u << 3) | (1u << 4));
+	if (!(event_flags() & timestamp_flag)) return SysStatus::Busy;
+	stamp = ConsumeTimestamp();
 	return SysStatus::OK;
 }
 
@@ -367,26 +423,38 @@ SysInitStatus RTC_cl::IRQ_en(IRQ_s source, FunctionalState enable)
 #else
 	const uint32_t index = bit == RTC_CR_WUTIE ? 1u : (bit == RTC_CR_TSIE ? 2u : 0u);
 #endif
-	const IRQn_Type vector = vectors[index];
 	if (enable && !(_registered & (1u << index))) {
+#if defined(STM32L0)
+		// Three EXTI lines share the same RTC vector on L0.
+		constexpr IRQn_Type vector = vectors[0];
+		const bool register_handler = _registered == 0;
+#else
+		const IRQn_Type vector = vectors[index];
+		constexpr bool register_handler = true;
+#endif
 		const bool was_enabled = NVIC_GetEnableIRQ(vector) != 0;
 		NVIC_DisableIRQ(vector);
-		const SysInitStatus result = IRQ_Registry::Register(vector, this);
-		if (result != SysInitStatus::InitOK) {
-			if (was_enabled) NVIC_EnableIRQ(vector);
-			return result;
+		if (register_handler) {
+			const SysInitStatus result = IRQ_Registry::Register(vector, this);
+			if (result != SysInitStatus::InitOK) {
+				if (was_enabled) NVIC_EnableIRQ(vector);
+				return result;
+			}
 		}
 		_registered |= 1u << index;
 #if defined(STM32G0)
 		EXTI->IMR1 |= EXTI_IMR1_IM19;
 #else
-		const uint32_t line = 1u << (index == 0 ? 17 : (index == 1 ? 22 : 21));
-		EXTI->PR = line;
-		EXTI->FTSR &= ~line;
-		EXTI->RTSR |= line;
-		EXTI->IMR |= line;
+		const uint32_t line = rtc_lines[index];
+		// An already enabled Timestamp route may have a pending TAMP/CSS event.
+		if (line != rtc_lines[2] || !(RTC_EXTI_MASK & line)) {
+			RTC_EXTI_PENDING = line;
+			RTC_EXTI_FALLING &= ~line;
+		}
+		RTC_EXTI_RISING |= line;
+		RTC_EXTI_MASK |= line;
 #endif
-		NVIC_EnableIRQ(vector);
+		if (register_handler || was_enabled) NVIC_EnableIRQ(vector);
 	}
 	WriteProtection(DISABLE);
 	if (enable) RTC->CR |= bit;
@@ -397,29 +465,27 @@ SysInitStatus RTC_cl::IRQ_en(IRQ_s source, FunctionalState enable)
 
 void RTC_cl::HandleIRQ()
 {
-	const uint32_t cr = RTC->CR;
-	const uint32_t flags = event_flags();
-	const uint32_t pending = flags & (cr >> RTC_CR_ALRAIE_Pos) & 15u;
+#if defined(STM32G0) || defined(STM32G4)
+	const uint32_t pending = RTC->MISR & event_mask;
+#else
+	const uint32_t pending = event_flags() & (RTC->CR >> RTC_CR_ALRAIE_Pos) & event_mask;
+#endif
 	if (!pending) return; // Shared TAMP vector: no enabled RTC source is pending.
 #if !defined(STM32G0)
 	// Clear only EXTI routes for sources handled in this pass. RTC flags below
 	// remain the authority, including when timestamp shares a vector with TAMP.
 	uint32_t lines = 0;
-	if (pending & 3u) lines |= 1u << 17;
-	if (pending & 4u) lines |= 1u << 22;
-	if (pending & 8u) lines |= 1u << 21;
-	EXTI->PR = lines;
+	if (pending & alarm_flags) lines |= rtc_lines[0];
+	if (pending & wake_flag) lines |= rtc_lines[1];
+	if (pending & timestamp_flag) lines |= rtc_lines[2];
+	RTC_EXTI_PENDING = lines;
 #endif
-	// Timestamp registers are erased by TSF clear: capture first, then acknowledge.
-	if (pending & 8u) {
-		const Timestamp stamp = ReadTimestamp(flags);
-		ClearFlags((1u << 3) | (flags & (1u << 4)));
-		OnTimestamp(stamp);
-	}
-	if (pending & 7u) ClearFlags(pending & 7u);
-	if (pending & 1u) OnAlarmA();
-	if (pending & 2u) OnAlarmB();
-	if (pending & 4u) OnWakeup();
+	if (pending & timestamp_flag) OnTimestamp(ConsumeTimestamp());
+	const uint32_t other_events = pending & (alarm_flags | wake_flag);
+	if (other_events) ClearFlags(other_events);
+	if (pending & alarm_a_flag) OnAlarmA();
+	if (pending & alarm_b_flag) OnAlarmB();
+	if (pending & wake_flag) OnWakeup();
 }
 
 SysStatus RTC_cl::SetCalibration(uint16_t calm, bool calp)
@@ -449,25 +515,37 @@ void RTC_cl::DeInit()
 	if (_owner != this) return;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(all_irqs | RTC_CR_ALRAE | RTC_CR_ALRBE | RTC_CR_WUTE | RTC_CR_TSE | RTC_CR_COE);
-	ClearFlags(0x1Fu);
+	ClearFlags(event_mask | overflow_flag);
 	WriteProtection(ENABLE);
 	for (uint32_t i = 0; i < sizeof(vectors) / sizeof(vectors[0]); ++i) {
+#if defined(STM32L0)
+		if (!_registered) break;
+#else
 		if (!(_registered & (1u << i))) continue;
+#endif
 		const IRQn_Type vector = vectors[i];
 		const bool enabled = NVIC_GetEnableIRQ(vector) != 0;
 		NVIC_DisableIRQ(vector);
 		IRQ_Registry::Unregister(vector, this);
+		const bool has_handlers = IRQ_Registry::HasHandlers(vector);
 #if defined(STM32G0)
 		EXTI->IMR1 &= ~EXTI_IMR1_IM19; // TAMP uses its own internal line 21.
 #else
-		// TAMP and timestamp share line 21; retain it for remaining handlers.
-		if (i != 2 || !IRQ_Registry::HasHandlers(vector)) {
-			const uint32_t line = 1u << (i == 0 ? 17 : (i == 1 ? 22 : 21));
-			EXTI->IMR &= ~line;
-			EXTI->PR = line;
+#if defined(STM32L0)
+		uint32_t lines = 0;
+		for (uint32_t route = 0; route < sizeof(rtc_lines) / sizeof(rtc_lines[0]); ++route)
+			if (_registered & (1u << route)) lines |= rtc_lines[route];
+#else
+		uint32_t lines = rtc_lines[i];
+#endif
+		// Leave the Timestamp route enabled for remaining TAMP/CSS handlers.
+		if (has_handlers) lines &= ~rtc_lines[2];
+		if (lines) {
+			RTC_EXTI_MASK &= ~lines;
+			RTC_EXTI_PENDING = lines;
 		}
 #endif
-		if (enabled && IRQ_Registry::HasHandlers(vector)) NVIC_EnableIRQ(vector);
+		if (enabled && has_handlers) NVIC_EnableIRQ(vector);
 	}
 	_registered = 0;
 	_owner = nullptr;

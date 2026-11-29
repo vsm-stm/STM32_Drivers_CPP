@@ -1,11 +1,11 @@
 /**
  * @file rtc.hpp
- * @brief Calendar RTC for STM32F4/F7/G0, callbacks through inheritance.
+ * @brief Calendar RTC for STM32F4/F7/G0/L0/G4, callbacks through inheritance.
  *
  * One object owns RTC after SetUp. Repeat setup is an error until DeInit.
  * Configuration runs in main with a working SysTick. IRQ callbacks must not
  * wait or change the registry. Object lifetime covers all its registrations.
- * On F4/F7, keep all RTC vectors at the same preemption priority.
+ * On F4/F7/G4, keep all RTC vectors at the same preemption priority.
  * DeInit releases events/IRQs but keeps the calendar running.
  *
  * Example (after System/RCC initialization):
@@ -17,7 +17,7 @@
  *   static Clock clock;
  *   clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255);
  *   clock.SetTime({14, 25, 0});
- *   clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+ *   clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
  *   clock.EnableWakeUpTimer(1); // Every two seconds with 1 Hz calendar.
  */
 #ifndef RTC_HPP_
@@ -26,8 +26,8 @@
 #include "system.hpp"
 #include "irq_registry.hpp"
 
-#if !defined(STM32F4) && !defined(STM32F7) && !defined(STM32G0)
-#error "RTC supports STM32F4/F7/G0 only"
+#if !defined(STM32F4) && !defined(STM32F7) && !defined(STM32G0) && !defined(STM32L0) && !defined(STM32G4)
+#error "RTC supports STM32F4/F7/G0/L0/G4 only"
 #endif
 
 class RTC_cl : public IIRQHandler
@@ -35,8 +35,13 @@ class RTC_cl : public IIRQHandler
 public:
 	/// LSE/LSI are started by SetUp. HSE and its RTC divider are caller prepared.
 	enum class CLK_Source {
+#if defined(STM32L0)
+		NO = 0, LSE = 1u << RCC_CSR_RTCSEL_Pos,
+		LSI = 2u << RCC_CSR_RTCSEL_Pos, HSE = 3u << RCC_CSR_RTCSEL_Pos
+#else
 		NO = 0, LSE = 1u << RCC_BDCR_RTCSEL_Pos,
 		LSI = 2u << RCC_BDCR_RTCSEL_Pos, HSE = 3u << RCC_BDCR_RTCSEL_Pos
+#endif
 	};
 	enum class WeekDay { Monday = 1, Tuesday, Wednesday, Thursday, Friday, Saturday, Sunday };
 	enum class IRQ_s { WUT = RTC_CR_WUTIE, ALR_A = RTC_CR_ALRAIE,
@@ -119,6 +124,7 @@ public:
 	 * Arm WakeUp + IRQ. counter 0..65535, normally period=counter+1 ticks.
 	 * WUCKSEL: 000=/16, 001=/8, 010=/4, 011=/2, 100=ck_spre,
 	 * 110=ck_spre with 65536 added to counter. Codes 101/111 are rejected.
+	 * The RTCCLK/2 selection (011) requires a nonzero counter.
 	 * With a 1 Hz calendar, EnableWakeUpTimer(1, 0b100) gives two seconds.
 	 * Rearm disables WUTE/WUTIE, waits WUTWF, clears stale WUTF, then arms.
 	 */
@@ -178,12 +184,12 @@ protected:
 
 private:
 	static RTC_cl* _owner;
-	uint8_t _registered = 0; ///< Own registrations, independent of NVIC state.
+	uint8_t _registered = 0; ///< Own EXTI routes, independent of NVIC state.
 	bool EnterInit(); ///< Unlock WPR, enter INIT; on failure exit INIT and relock.
 	bool ExitInit(); ///< Exit INIT, sync shadows, lock WPR.
 	static bool Sync();
 	static void ClearFlags(uint32_t flags); ///< ALRA/B/WUT/TS/TSOV normalized bits 0..4.
-	static Timestamp ReadTimestamp(uint32_t flags);
+	static Timestamp ConsumeTimestamp();
 	static RtcTime DecodeTime(uint32_t value);
 	static RtcDate DecodeDate(uint32_t value);
 	SysStatus Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig& config);
