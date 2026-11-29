@@ -38,7 +38,7 @@ After that the workflow is always the same: `SetUp()` → `AddChannel()` → `St
 
 ## 2. Constant Initialization and Constructor Diagnostics
 
-Declare the object at file scope with `constinit` (or as `static constinit` inside a function). Arguments: `ADC_N::_N::instance`, mode, optional DMA (named `_N::DMA::...` route on F4/F7, physical `DMAx_Channely_BASE` on G0 — the ADC supplies the request ID), optional `TIM*` and trigger.
+Declare the object at file scope with `constinit` (or as `static constinit` inside a function). Arguments: `ADC_N::_N::instance`, mode, optional DMA (named `_N::DMA::...` route on F4/F7/L0, physical `DMAx_Channely_BASE` on G0/G4 — the ADC supplies the request ID), optional `TIM*` and trigger.
 
 What happens with a wrong argument (e.g. `Continuous` together with a trigger):
 
@@ -81,6 +81,7 @@ What `Start()` does depends on the constructor:
 - With DMA bound, `Start(buf, len)` always uses DMA and needs a buffer and length.
 - Without DMA, call `Start()`; passing a buffer/length → `Error`.
 - After a finite capture, just call `Start()` again — no new `SetUp()`/`AddChannel()`.
+- G0/L0/G4 program the fixed conversion mode during `SetUp()`. Starting a capture leaves the ADC powered on.
 - While a capture is running, another `Start()` or a channel change → `Busy`.
 - `Stop()` keeps bindings and channels. A second `SetUp()` requires `DeInit()`.
 - There is no `AttachDMA`/`AttachTrig`/`AttachExtTrig`, `Start_DMA`, `StartCont` or any other way to change bindings at run time. Copy/move are disabled.
@@ -95,7 +96,7 @@ What `Start()` does depends on the constructor:
 
 - Initialize System/RCC first.
 - Call `SetUp()`, `AddChannel()`/`ClearChannels()`, `Start()`, `Stop()` and `DeInit()` one after another from `main`.
-- SysTick must run. G0 hardware handshakes have a 2-tick budget — about 1–2 ms with a 1 ms tick, depending on when in the tick the wait starts.
+- SysTick must run. G0/L0/G4 hardware handshakes have a 2-tick budget — about 1–2 ms with a 1 ms tick, depending on when in the tick the wait starts.
 - Interrupt handlers never wait; `Stop()`/`DeInit()` in `main` may wait for the hardware to stop.
 
 **Serialization:**
@@ -118,15 +119,18 @@ What `Start()` does depends on the constructor:
 | --- | --- |
 | F4/F7 | `ADC_N::_1::PA0_IN0`, `ADC_N::_3::PF6_IN4` |
 | G0 | `ADC_N::IN::PA0_IN0` |
+| L0 | `ADC_N::_1::PA0_IN0` |
+| G4 | `ADC_N::_1::PA0_IN1`, `ADC_N::_2::PA6_IN3` |
 
 Whether the pin is bonded in your package and the exact hardware route are for the application to check.
 
-**Sequence:** the order of `AddChannel()` calls is the order of results.
+**Sequence:** on F4/F7/G0/G4, the order of `AddChannel()` calls is the order of results. L0 scans in ascending input-number order.
 
 | Family | Sequence capability |
 | --- | --- |
-| F4/F7 | up to 16 ranks, any order, repeats allowed |
+| F4/F7/G4 | up to 16 ranks, any order, repeats allowed |
 | G0 | up to 8 ordered ranks for inputs 0…14; a 9th rank or an input above 14 switches to bitmask mode — then channels must be strictly ascending without repeats |
+| L0 | one conversion per selected input; a duplicate `AddChannel()` returns `Error` |
 
 A physical input used more than once must use the same sampling time each time.
 
@@ -136,10 +140,14 @@ A physical input used more than once must use the same sampling time each time.
 | --- | --- | --- |
 | F4/F7 | PCLK2 / 4 | per channel (`CH_SMPL`) |
 | G0 | PCLK / 2 | `SetUp()` defines SMP1/SMP2; each `AddChannel()` picks one of them |
+| L0 | PCLK2 / 4 | one `SetUp(SMPL)` value for every channel; `AddChannel()` takes only the input |
+| G4 | HCLK / 4 | per channel (`CH_SMPL`) |
 
 On F4/F7 the ADC prescaler (ADCPRE) is **shared** by ADC1/2/3 even in independent mode: configure all ADCs before starting any. No common/multi-ADC manager is provided.
 
-**Internal channels** VREFINT/TEMP/VBAT are added as `INTERNAL` inputs on ADC1.
+On G4 the first owner initializes the ADC12 or ADC345 group clock. Each ADC is owned separately; the last `DeInit()` resets and gates the group. Internal source enables stay active while any ADC in the group is owned. Use the driver for all ADCs in a group.
+
+**Internal channels:** F4/F7/G0 expose VREFINT/TEMP/VBAT on ADC1. L0 exposes VREFINT and TEMP where available. On G4 availability depends on the ADC instance. Requesting an unavailable input returns `Error`.
 
 - Choose the sampling time from the datasheet and the ADC clock — the short default for external inputs may be too short.
 - `Delay_ms(1)` on enabling an internal source covers its start-up, not the sampling time of each conversion. Sampling is not chosen automatically.
@@ -155,7 +163,7 @@ On F4/F7 the ADC prescaler (ADCPRE) is **shared** by ADC1/2/3 even in independen
 
 | Source | Behaviour |
 | --- | --- |
-| `EOC`/`EOS` | F4/F7: two names for one source, calls only `OnEOS()`; G0: separate events |
+| `EOC`/`EOS` | F4/F7: two names for one source, calls only `OnEOS()`; G0/L0/G4: separate events |
 | `OVR` | overrun reported through `OnError()` |
 | `DMA_HT` | off by default; enable while idle, **before** `Start()`, to get `OnDmaHalf()` |
 | `DMA_TC` | on by default; cannot be disabled for a finite capture |
@@ -180,7 +188,7 @@ protected:
 };
 ```
 
-- G0 also has `OnEOC()`.
+- G0/L0/G4 also have `OnEOC()`.
 - You do not need to call the base callbacks for the operation to complete.
 - Do not call `GetData()` while DMA owns DR — reading DR can steal a DMA sample.
 - Without DMA, DR holds one result, not a scan buffer; scans and `Continuous` can overwrite an unread result.
@@ -195,7 +203,9 @@ protected:
 | --- | --- |
 | Timer TRGO | `tim.SetUp(freq)` then `tim.SetUpTrigger()` |
 | Timer CCx | `tim.SetCompareIRQ(ch, compare, nullptr)` |
-| EXTI11 | `timer = nullptr`; the application configures the EXTI line/edge routing (rising edge) |
+| EXTI11 / EXTI2 | `timer = nullptr`; the application configures the EXTI routing and rising edge |
+
+L0 supports software start and EXTI11. G4 supports software start and EXTI11 for ADC1/2 or EXTI2 for ADC3/4/5. Timer binding is available on F4/F7/G0.
 
 - The ADC does **not** choose the timer frequency, compare value, TRGO or EXTI routing.
 - The timer must match the selected `ADC_N::Trigger`; the constructor checks only that a timer pointer is present (or absent) as required, not the hardware route.
@@ -209,7 +219,7 @@ EXTSEL values are family-specific and listed in `enum Trigger`. TRGO2 is not sup
 
 ## 8. HT/TC and Cache Ownership
 
-**DMA buffer policy.** The last constructor argument is `System::CachePolicy`, fixed for the object. `Cacheable` is the default and accepts any valid DMA buffer, including non-cacheable memory; the F7 driver performs its normal cache operations without detecting the memory region. `NonCacheable` skips every cache call for every ADC DMA buffer and each completed half. The application must then place **every** buffer used by that object entirely in DTCM or non-cacheable MPU memory; a cacheable buffer in this mode is a caller error. The policy does not place buffers or configure MPU. F4/G0 perform no cache operations with either value. DMA completion and buffer ownership requirements remain unchanged.
+**DMA buffer policy.** The last constructor argument is `System::CachePolicy`, fixed for the object. `Cacheable` is the default and accepts any valid DMA buffer, including non-cacheable memory; the F7 driver performs its normal cache operations without detecting the memory region. `NonCacheable` skips every cache call for every ADC DMA buffer and each completed half. The application must then place **every** buffer used by that object entirely in DTCM or non-cacheable MPU memory; a cacheable buffer in this mode is a caller error. The policy does not place buffers or configure MPU. F4/G0/L0/G4 perform no cache operations with either value. DMA completion and buffer ownership requirements remain unchanged.
 
 F7 example (supply only non-cacheable buffers to this object):
 
@@ -220,7 +230,7 @@ constinit ADC_N adc(A::instance, ADC_N::Conversion::Continuous,
     System::CachePolicy::NonCacheable);
 ```
 
-**Cache operations around DMA** (F7; empty on F4/G0):
+**Cache operations around DMA** (F7 only):
 
 | Moment | Operation |
 | --- | --- |
@@ -252,9 +262,9 @@ A finite capture may also use HT, but the final TC still returns all samples.
 **On an error** conversions and the timer stop and a DMA stop is requested:
 
 - **F4/F7:** stays `Busy` until the DMA interrupt confirms the stop (TC, or hardware TE with EN = 0); then `Error` and exactly one `OnError()`.
-- **G0:** the packet is discarded without reading CNDTR as a partial length; `Error`/`OnError()` are published right after the stop command. No waiting in interrupts.
+- **G0/L0/G4:** the packet is discarded without reading CNDTR as a partial length; `Error`/`OnError()` are published right after the stop command. No waiting in interrupts.
 
-Error data is neither cache-invalidated nor meant to be read. No success callback follows a detected error. The next `Start()` from `main` re-arms the sources and handshakes.
+Error data is neither cache-invalidated nor meant to be read. No success callback follows a detected error. The next `Start()` from `main` re-arms the sources. On G0/L0/G4 it returns `Busy` if the conversion stop is still in progress.
 
 **`Stop()`** (from `main`): stops timer/ADC, confirms the DMA stop, keeps the configuration and calls no callbacks. An earlier error is still reported in its return status.
 
@@ -389,7 +399,7 @@ Check every `SetUp()`/`AddChannel()`/`Start()` result.
 
 ### Inherited conversion callbacks without DMA
 
-F4/F7 EOC and EOS share one source: override OnEOS. G0 also has OnEOC; do not read DR twice by enabling both callbacks for one sample. This example enables EOS/OVR and reads a single configured input. It uses no DMA and no CPU busy-wait. OnError records a mask; read status in main before another Start. For a scan, reading only one final DR does not retrieve every channel: use DMA to preserve the whole sequence.
+F4/F7 EOC and EOS share one source: override OnEOS. G0/L0/G4 also have OnEOC; do not read DR twice by enabling both callbacks for one sample. This example enables EOS/OVR and reads a single configured input. It uses no DMA and no CPU busy-wait. OnError records a mask; read status in main before another Start. For a scan, reading only one final DR does not retrieve every channel: use DMA to preserve the whole sequence.
 
 ```cpp
 #include "adc.hpp"
@@ -455,6 +465,37 @@ SysStatus StopFromMain() { return adc.Stop(); }
 // HT: samples[0..16); circular TC with HT enabled: samples[16..32).
 ```
 
+### L0 software start and G4 EXTI capture
+
+For G4, use an `ADC_N` subclass to publish HT/TC notifications as in the circular DMA example above. Each half of this buffer holds four complete sequences. Stop from `main` after disabling the external trigger.
+
+```cpp
+// L0
+using A = ADC_N::_1;
+constinit ADC_N adc(A::instance, ADC_N::Conversion::Single);
+if (adc.SetUp(ADC_N::SMPL::CYC_39_5) == SysInitStatus::InitOK
+    && adc.AddChannel(A::PA0_IN0) == SysStatus::OK
+    && adc.Start() == SysStatus::OK) {
+    // poll GetStatus() from main, then read GetData()
+}
+```
+
+```cpp
+// G4
+using A = ADC_N::_1;
+constinit ADC_N adc(A::instance, ADC_N::Conversion::Single,
+    DMA1_Channel1_BASE, nullptr, ADC_N::Trigger::EXTI11);
+static uint16_t samples[16];
+if (adc.SetUp() == SysInitStatus::InitOK
+    && adc.AddChannel(A::PA0_IN1, ADC_N::CH_SMPL::CYC_24_5) == SysStatus::OK
+    && adc.AddChannel(A::PA1_IN2, ADC_N::CH_SMPL::CYC_47_5) == SysStatus::OK) {
+    // Configure EXTI11 before arming the capture.
+    adc.IRQ_en(ADC_N::IRQ::DMA_HT, ENABLE);
+    const auto status = adc.Start(samples, 16);
+    // status == OK: each edge captures PA0 then PA1.
+}
+```
+
 ---
 
 ## 12. Edge Cases
@@ -514,7 +555,7 @@ SysStatus StopFromMain() { return adc.Stop(); }
 
 ## 2. Постоянная инициализация и диагностика конструктора
 
-Объявляйте объект глобально с `constinit` (или как `static constinit` внутри функции). Аргументы: `ADC_N::_N::instance`, режим, необязательный DMA (именованный маршрут `_N::DMA::...` на F4/F7, физический `DMAx_Channely_BASE` на G0 — номер запроса подставляет АЦП), необязательные `TIM*` и триггер.
+Объявляйте объект глобально с `constinit` (или как `static constinit` внутри функции). Аргументы: `ADC_N::_N::instance`, режим, необязательный DMA (именованный маршрут `_N::DMA::...` на F4/F7/L0, физический `DMAx_Channely_BASE` на G0/G4 — номер запроса подставляет АЦП), необязательные `TIM*` и триггер.
 
 Что происходит при неверном аргументе (например, `Continuous` вместе с триггером):
 
@@ -542,7 +583,7 @@ SysStatus Start(uint16_t* buf = nullptr, uint32_t len = 0);
 
 Порядок: **конструктор → `SetUp()` → `AddChannel()` → при необходимости `IRQ_en()` → `Start()`**.
 
-АЦП содержит собственный `DMA_Sx`. На F4/F7 передаётся именованный `DMAReq`, на G0 — только физический канал DMA; источник запроса АЦП выбирается автоматически.
+АЦП содержит собственный `DMA_Sx`. На F4/F7/L0 передаётся именованный `DMAReq`, на G0/G4 — только физический канал DMA; источник запроса АЦП выбирается автоматически.
 
 Что делает `Start()` в зависимости от конструктора:
 
@@ -560,6 +601,7 @@ SysStatus Start(uint16_t* buf = nullptr, uint32_t len = 0);
 - Если DMA привязан, `Start(buf, len)` всегда использует его и требует буфер и длину.
 - Без DMA вызывайте `Start()`; переданные буфер/длина → `Error`.
 - После конечного захвата просто снова вызовите `Start()` — без повторных `SetUp()`/`AddChannel()`.
+- На G0/L0/G4 фиксированный режим записывается в `SetUp()`. При запуске захвата АЦП остаётся включённым.
 - Во время захвата новый `Start()` или изменение каналов → `Busy`.
 - `Stop()` сохраняет привязки и каналы. Повторный `SetUp()` — только после `DeInit()`.
 - `AttachDMA`/`AttachTrig`/`AttachExtTrig`, `Start_DMA`/`StartCont`/`StartCont_DMA`/`StartTrig_DMA` удалены; способов сменить привязки во время работы нет. Копирование и перемещение запрещены.
@@ -574,7 +616,7 @@ SysStatus Start(uint16_t* buf = nullptr, uint32_t len = 0);
 
 - System/RCC настраиваются заранее.
 - `SetUp()`, `AddChannel()`/`ClearChannels()`, `Start()`, `Stop()` и `DeInit()` вызываются последовательно из `main`.
-- Нужен работающий SysTick. Аппаратные ожидания на G0 ограничены 2 тиками — при тике 1 мс это примерно 1–2 мс в зависимости от фазы начала ожидания.
+- Нужен работающий SysTick. Аппаратные ожидания на G0/L0/G4 ограничены 2 тиками — при тике 1 мс это примерно 1–2 мс в зависимости от фазы начала ожидания.
 - В прерываниях ожиданий нет; `Stop()`/`DeInit()` из `main` могут ждать остановки аппаратуры.
 
 **Согласование:**
@@ -597,15 +639,18 @@ SysStatus Start(uint16_t* buf = nullptr, uint32_t len = 0);
 | --- | --- |
 | F4/F7 | `ADC_N::_1::PA0_IN0`, `ADC_N::_3::PF6_IN4` |
 | G0 | `ADC_N::IN::PA0_IN0` |
+| L0 | `ADC_N::_1::PA0_IN0` |
+| G4 | `ADC_N::_1::PA0_IN1`, `ADC_N::_2::PA6_IN3` |
 
 Наличие вывода в корпусе и точный аппаратный маршрут проверяет приложение.
 
-**Последовательность:** порядок вызовов `AddChannel()` — это порядок результатов.
+**Последовательность:** на F4/F7/G0/G4 порядок вызовов `AddChannel()` определяет порядок результатов. L0 сканирует входы по возрастанию аппаратного номера.
 
 | Семейство | Возможности последовательности |
 | --- | --- |
-| F4/F7 | до 16 позиций, любой порядок, повторы разрешены |
+| F4/F7/G4 | до 16 позиций, любой порядок, повторы разрешены |
 | G0 | до 8 упорядоченных позиций для входов 0…14; девятая позиция или вход выше 14 включает режим битовой маски — тогда каналы должны идти строго по возрастанию без повторов |
+| L0 | один отсчёт на выбранный вход; повторный `AddChannel()` возвращает `Error` |
 
 Физический вход, использованный несколько раз, должен везде иметь одинаковое время выборки.
 
@@ -615,10 +660,14 @@ SysStatus Start(uint16_t* buf = nullptr, uint32_t len = 0);
 | --- | --- | --- |
 | F4/F7 | PCLK2 / 4 | для каждого канала (`CH_SMPL`) |
 | G0 | PCLK / 2 | `SetUp()` задаёт SMP1/SMP2, каждый `AddChannel()` выбирает одно из них |
+| L0 | PCLK2 / 4 | одно время `SetUp(SMPL)` для всех каналов, `AddChannel()` принимает только вход |
+| G4 | HCLK / 4 | для каждого канала (`CH_SMPL`) |
 
 На F4/F7 предделитель АЦП (ADCPRE) **общий** для ADC1/2/3 даже в независимом режиме: сначала настройте все АЦП, потом запускайте любой. Менеджера общего/многоканального режима нет.
 
-**Внутренние каналы** VREFINT/TEMP/VBAT добавляются как входы `INTERNAL` на ADC1.
+На G4 первый владелец настраивает такты группы ADC12 или ADC345. Каждый ADC захватывается отдельно. После последнего `DeInit()` драйвер сбрасывает группу и выключает её такты. Общие внутренние источники остаются включёнными, пока в группе есть владелец. Все ADC группы должны управляться через драйвер.
+
+**Внутренние каналы:** на F4/F7/G0 входы VREFINT/TEMP/VBAT доступны через ADC1. На L0 есть VREFINT и TEMP там, где он доступен. На G4 набор зависит от экземпляра ADC. Вызов с недоступным источником возвращает `Error`.
 
 - Время выборки выбирайте по datasheet и частоте АЦП — короткое значение по умолчанию для внешних входов может не подойти.
 - `Delay_ms(1)` при включении внутреннего источника покрывает его запуск, а не время выборки каждого отсчёта. Автоподбора времени выборки нет.
@@ -634,7 +683,7 @@ SysStatus Start(uint16_t* buf = nullptr, uint32_t len = 0);
 
 | Источник | Поведение |
 | --- | --- |
-| `EOC`/`EOS` | F4/F7: два имени одного источника, вызывается только `OnEOS()`; G0: отдельные события |
+| `EOC`/`EOS` | F4/F7: два имени одного источника, вызывается только `OnEOS()`; G0/L0/G4: отдельные события |
 | `OVR` | переполнение сообщается через `OnError()` |
 | `DMA_HT` | по умолчанию выключен; включите в простое, **до** `Start()`, чтобы получать `OnDmaHalf()` |
 | `DMA_TC` | по умолчанию включён; для конечного захвата отключить нельзя |
@@ -659,7 +708,7 @@ protected:
 };
 ```
 
-- На G0 есть также `OnEOC()`.
+- На G0/L0/G4 есть также `OnEOC()`.
 - Вызывать базовые callback для завершения операции не нужно.
 - Не вызывайте `GetData()`, пока DR принадлежит DMA — чтение DR может забрать отсчёт DMA.
 - Без DMA DR хранит один результат, а не буфер сканирования; сканирование и `Continuous` могут перезаписать непрочитанный результат.
@@ -674,7 +723,9 @@ protected:
 | --- | --- |
 | TRGO таймера | `tim.SetUp(freq)`, затем `tim.SetUpTrigger()` |
 | CCx таймера | `tim.SetCompareIRQ(ch, compare, nullptr)` |
-| EXTI11 | `timer = nullptr`; маршрутизацию линии EXTI и фронт (нарастающий) настраивает приложение |
+| EXTI11 / EXTI2 | `timer = nullptr`; маршрутизацию EXTI и нарастающий фронт настраивает приложение |
+
+На L0 доступны программный запуск и EXTI11. На G4 доступны программный запуск и EXTI11 для ADC1/2 или EXTI2 для ADC3/4/5. Привязка к таймеру доступна на F4/F7/G0.
 
 - АЦП **не** задаёт частоту таймера, значение сравнения, TRGO или маршрутизацию EXTI.
 - Таймер должен соответствовать выбранному `ADC_N::Trigger`; конструктор проверяет только наличие (или отсутствие) указателя на таймер, а не аппаратный маршрут. Источник-таймер без TIM, либо TIM вместе с `None`/`EXTI11` отклоняются при `constinit`.
@@ -688,7 +739,7 @@ protected:
 
 ## 8. HT/TC и кеш
 
-**Политика DMA-буферов.** Последний аргумент конструктора — `System::CachePolicy`, неизменный для объекта. По умолчанию `Cacheable`: можно передавать любой допустимый DMA-буфер, включая некешируемую память; на F7 драйвер выполняет обычное обслуживание кеша без определения области памяти. `NonCacheable` пропускает все вызовы обслуживания кеша для каждого DMA-буфера ADC и каждой завершённой половины. В этом режиме приложение обязано размещать **все** используемые объектом буферы целиком в DTCM или некешируемой памяти MPU; передача кешируемого буфера — ошибка вызывающего кода. Политика не размещает буферы и не настраивает MPU. На F4/G0 при обоих значениях операций с кешем нет. Требования к завершению DMA и владению буфером сохраняются.
+**Политика DMA-буферов.** Последний аргумент конструктора — `System::CachePolicy`, неизменный для объекта. По умолчанию `Cacheable`: можно передавать любой допустимый DMA-буфер, включая некешируемую память; на F7 драйвер выполняет обычное обслуживание кеша без определения области памяти. `NonCacheable` пропускает все вызовы обслуживания кеша для каждого DMA-буфера ADC и каждой завершённой половины. В этом режиме приложение обязано размещать **все** используемые объектом буферы целиком в DTCM или некешируемой памяти MPU; передача кешируемого буфера — ошибка вызывающего кода. Политика не размещает буферы и не настраивает MPU. На F4/G0/L0/G4 при обоих значениях операций с кешем нет. Требования к завершению DMA и владению буфером сохраняются.
 
 Пример F7 (этому объекту передаются только некешируемые буферы):
 
@@ -699,7 +750,7 @@ constinit ADC_N adc(A::instance, ADC_N::Conversion::Continuous,
     System::CachePolicy::NonCacheable);
 ```
 
-**Операции с кешем вокруг DMA** (F7; на F4/G0 пустые):
+**Операции с кешем вокруг DMA** (только F7):
 
 | Момент | Операция |
 | --- | --- |
@@ -731,9 +782,9 @@ constinit ADC_N adc(A::instance, ADC_N::Conversion::Continuous,
 **При ошибке** преобразования и таймер останавливаются, запрашивается остановка DMA:
 
 - **F4/F7:** состояние `Busy` сохраняется, пока прерывание DMA не подтвердит остановку (TC или аппаратный TE при EN = 0); затем `Error` и ровно один `OnError()`.
-- **G0:** пакет отбрасывается без чтения CNDTR как длины частичных данных; `Error`/`OnError()` публикуются сразу после команды остановки. Ожиданий в прерываниях нет.
+- **G0/L0/G4:** пакет отбрасывается без чтения CNDTR как длины частичных данных; `Error`/`OnError()` публикуются сразу после команды остановки. Ожиданий в прерываниях нет.
 
-Ошибочные данные не инвалидируются в кеше и не предназначены для чтения. После обнаруженной ошибки «успешные» callback не вызываются. Следующий `Start()` из `main` снова разрешает источники и выполняет нужные handshake.
+Ошибочные данные не инвалидируются в кеше и не предназначены для чтения. После обнаруженной ошибки «успешные» callback не вызываются. Следующий `Start()` из `main` снова готовит источники. На G0/L0/G4 он возвращает `Busy`, пока остановка преобразования ещё выполняется.
 
 **`Stop()`** (из `main`): останавливает таймер/АЦП, подтверждает остановку DMA, сохраняет настройки и callback не вызывает. Ранее зафиксированная ошибка по-прежнему возвращается в его статусе.
 
@@ -934,6 +985,37 @@ void Setup() {
 }
 SysStatus StopFromMain() { return adc.Stop(); }
 // HT: samples[0..16); circular TC with HT enabled: samples[16..32).
+```
+
+### Программный запуск на L0 и захват по EXTI на G4
+
+На G4 используйте наследника `ADC_N` для уведомлений HT/TC, как в примере кольцевого DMA выше. Каждая половина буфера вмещает четыре полные последовательности. Для остановки отключите внешний источник и вызовите `Stop()` из `main`.
+
+```cpp
+// L0
+using A = ADC_N::_1;
+constinit ADC_N adc(A::instance, ADC_N::Conversion::Single);
+if (adc.SetUp(ADC_N::SMPL::CYC_39_5) == SysInitStatus::InitOK
+    && adc.AddChannel(A::PA0_IN0) == SysStatus::OK
+    && adc.Start() == SysStatus::OK) {
+    // опрашивайте GetStatus() из main, затем прочитайте GetData()
+}
+```
+
+```cpp
+// G4
+using A = ADC_N::_1;
+constinit ADC_N adc(A::instance, ADC_N::Conversion::Single,
+    DMA1_Channel1_BASE, nullptr, ADC_N::Trigger::EXTI11);
+static uint16_t samples[16];
+if (adc.SetUp() == SysInitStatus::InitOK
+    && adc.AddChannel(A::PA0_IN1, ADC_N::CH_SMPL::CYC_24_5) == SysStatus::OK
+    && adc.AddChannel(A::PA1_IN2, ADC_N::CH_SMPL::CYC_47_5) == SysStatus::OK) {
+    // Настройте EXTI11 перед запуском.
+    adc.IRQ_en(ADC_N::IRQ::DMA_HT, ENABLE);
+    const auto status = adc.Start(samples, 16);
+    // status == OK: каждый фронт запускает выборку PA0, затем PA1.
+}
 ```
 
 ---
