@@ -711,9 +711,9 @@ SysStatus StartPattern(uint16_t value, uint16_t frames) {
 ### Slave RX — end of packet on NSS rising edge
 
 Wire SPI1 NSS to PA4, SCK to PA5 and MOSI to PA7. Hold NSS high during setup.
-On F4/F7/G0 the example sets up `EXTI_Line` first, then SPI selects the NSS
-alternate function. On G4/L0 configure a rising-edge EXTI for PA4 before
-`Setup()` and call `NssRisingIRQ()` after acknowledging the interrupt.
+Enable both `SPI` and `EXTI` in the `drivers` list in `project.json`.
+On F4/F7/G0/G4/L0 the example sets up `EXTI_Line` first, then SPI selects the
+NSS alternate function. The EXTI callback calls `NssReleased()`.
 Keep SPI and NSS EXTI at the same preemption priority.
 
 Call `Setup()` once and `Poll()` in main. Implement `HandlePacket()` to
@@ -724,9 +724,7 @@ processed and re-armed before asserting NSS again.
 
 ```cpp
 #include "spi.hpp"
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
 #include "exti.hpp"
-#endif
 
 using S = SPI::_1;
 constexpr PIN nss = S::SS::PA4;
@@ -735,19 +733,13 @@ constinit SPI slave(S::instance, SPI::Direction::RX,
 static uint8_t packet[32];
 void HandlePacket(const uint8_t* data, uint32_t frames, bool truncated);
 
-void NssRisingIRQ() {
-    slave.NssReleased();
-}
-
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
 class NssEdge : public EXTI_Line {
 public:
     using EXTI_Line::EXTI_Line;
 protected:
-    void OnInterrupt() override { NssRisingIRQ(); }
+    void OnInterrupt() override { slave.NssReleased(); }
 };
 constinit NssEdge nss_edge(nss, EXTI_Line::Edge::Rising);
-#endif
 
 void SetupSpi() {
     if (slave.SetUp(SPI::Master_sel::Slave, SPI::NSS_ctrl::Hard)
@@ -761,10 +753,8 @@ void Arm() {
 }
 
 void Setup() {
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
     if (nss_edge.SetUp() != SysInitStatus::InitOK)
         System::DebugTrap("SPI NSS EXTI setup");
-#endif
     SetupSpi();
     Arm();
 }
@@ -1578,11 +1568,11 @@ SysStatus StartPattern(uint16_t value, uint16_t frames) {
 ### Slave RX — конец пакета по фронту NSS
 
 Подключите NSS SPI1 к PA4, SCK к PA5 и MOSI к PA7. Во время настройки
-держите NSS высоким. На F4/F7/G0 пример сначала настраивает `EXTI_Line`,
-затем SPI переводит NSS в альтернативную функцию. На G4/L0 настройте
-EXTI по восходящему фронту PA4 до `Setup()` и после подтверждения
-прерывания вызывайте `NssRisingIRQ()`. У SPI и NSS EXTI должен быть
-одинаковый приоритет вытеснения.
+держите NSS высоким. В `project.json` добавьте `SPI` и `EXTI` в список
+`drivers`. На F4/F7/G0/G4/L0 пример сначала настраивает
+`EXTI_Line`, затем SPI переводит NSS в альтернативную функцию.
+Обработчик EXTI вызывает `NssReleased()`. У SPI и NSS EXTI должен
+быть одинаковый приоритет вытеснения.
 
 Вызовите `Setup()` один раз и `Poll()` из main. Реализуйте
 `HandlePacket()` и обработайте сохранённые кадры до выхода из функции.
@@ -1593,9 +1583,7 @@ RX IRQ. Следующий пакет master начинает после обр�
 
 ```cpp
 #include "spi.hpp"
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
 #include "exti.hpp"
-#endif
 
 using S = SPI::_1;
 constexpr PIN nss = S::SS::PA4;
@@ -1604,19 +1592,13 @@ constinit SPI slave(S::instance, SPI::Direction::RX,
 static uint8_t packet[32];
 void HandlePacket(const uint8_t* data, uint32_t frames, bool truncated);
 
-void NssRisingIRQ() {
-    slave.NssReleased();
-}
-
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
 class NssEdge : public EXTI_Line {
 public:
     using EXTI_Line::EXTI_Line;
 protected:
-    void OnInterrupt() override { NssRisingIRQ(); }
+    void OnInterrupt() override { slave.NssReleased(); }
 };
 constinit NssEdge nss_edge(nss, EXTI_Line::Edge::Rising);
-#endif
 
 void SetupSpi() {
     if (slave.SetUp(SPI::Master_sel::Slave, SPI::NSS_ctrl::Hard)
@@ -1630,10 +1612,8 @@ void Arm() {
 }
 
 void Setup() {
-#if defined(STM32F4) || defined(STM32F7) || defined(STM32G0)
     if (nss_edge.SetUp() != SysInitStatus::InitOK)
         System::DebugTrap("SPI NSS EXTI setup");
-#endif
     SetupSpi();
     Arm();
 }

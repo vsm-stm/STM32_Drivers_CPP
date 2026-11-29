@@ -23,7 +23,7 @@ Every module document follows the same layout as [GPIO.md](GPIO.md): English/Р�
 
 A C++20 library on top of CMSIS for the **STM32G0**, **STM32F4** and **STM32F7** families.
 
-System, GPIO and RCC also support **STM32L0/G4** with hardware selection at compilation. Main Flash is available on L0 and G4 with a matching bank map. DMA, USART and SPI are also supported on both families. See [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support).
+System, GPIO and RCC also support **STM32L0/G4** with hardware selection at compilation. Main Flash is available on L0 and G4 with a matching bank map. DMA, USART, SPI and EXTI are also supported on both families. See [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support).
 
 - **Core** (always built): System, RCC, GPIO, Flash, IRQ_Registry.
 - **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
@@ -120,7 +120,7 @@ directory propagation were also checked; this is not a full firmware build.
 
 Behaviour and limitations of each module are in its own document (e.g. [RTC.md](RTC.md), [ADC.md](ADC.md), [DAC.md](DAC.md), [DMA.md](DMA.md)).
 
-The full library supports F4/F7/G0. The core modules, DMA, USART and SPI also build on L0 and G4 with a supported Flash map. Some optional drivers are still limited to F4/F7/G0. See [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support) and "Adding a new MCU".
+The full library supports F4/F7/G0. The core modules, DMA, USART, SPI and EXTI also build on L0 and G4 with a supported Flash map. Some optional drivers are still limited to F4/F7/G0. See [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support) and "Adding a new MCU".
 
 ---
 
@@ -910,7 +910,7 @@ if (saved != SysStatus::OK) {
 
 **Files:** `dac.hpp`, `dac.cpp` · **Details:** [DAC.md](DAC.md)
 
-Enable `"drivers": ["DAC"]`. CH1 = PA4, CH2 = PA5 where available.
+Enable `"drivers": ["DAC"]` on F4/F7/G0/L0/G4 devices with DAC1. DAC1 uses PA4 for CH1 and PA5 for CH2 where available. G4 devices with DAC2 expose CH1 on PA6 through `DAC_Module::_2::instance`.
 
 ```cpp
 constinit DAC_Module output(DAC_Module::_1::instance, DAC_Module::CHANNEL::CH1);
@@ -921,10 +921,10 @@ if (output.SetUp() == SysInitStatus::InitOK) {
 output.DeInit();
 ```
 
-- `SetUp()` selects direct buffered 12-bit output, initially 0.
+- `SetUp()` selects direct buffered 12-bit output, initially 0. On G4 it selects `HFSEL` from HCLK and uses SysTick to wait up to 2 ms for `DACxRDY`.
 - `SetValue()`: `NotInit` before setup / after `DeInit()`; `Error` for values > 4095 (previous code kept); `OK` after one register write. Analog start-up/settling time is per the datasheet.
 - A repeated `SetUp()` needs `DeInit()`. `DeInit()` disables only this channel and keeps the other channel, clocks and the pin's analog mode. Copy/move are disabled; the destructor does nothing.
-- F410 has CH1 only; selecting the module on a device without a DAC is a compile error.
+- F410 and some L0 devices have CH1 only. Selecting the module on a device without a DAC is a compile error.
 
 ---
 
@@ -997,7 +997,7 @@ system.hpp
 
 C++20-библиотека поверх CMSIS для семейств **STM32G0**, **STM32F4** и **STM32F7**.
 
-System, GPIO и RCC также поддерживают **STM32L0/G4** с выбором аппаратной реализации при компиляции. На L0 и G4 доступны основная Flash с согласованной картой банков, DMA, USART и SPI. См. [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств).
+System, GPIO и RCC также поддерживают **STM32L0/G4** с выбором аппаратной реализации при компиляции. На L0 и G4 доступны основная Flash с согласованной картой банков, DMA, USART, SPI и EXTI. См. [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств).
 
 - **Ядро** (собирается всегда): System, RCC, GPIO, Flash, IRQ_Registry.
 - **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
@@ -1086,7 +1086,7 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 
 Поведение и ограничения каждого модуля описаны в его документе (например, [RTC.md](RTC.md), [ADC.md](ADC.md), [DAC.md](DAC.md), [DMA.md](DMA.md)).
 
-Полная библиотека поддерживает F4/F7/G0. Базовые модули, DMA, USART и SPI также собираются на L0 и G4 с поддерживаемой картой Flash. Часть дополнительных драйверов пока ограничена F4/F7/G0. См. [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств) и «Добавление нового МК».
+Полная библиотека поддерживает F4/F7/G0. Базовые модули, DMA, USART, SPI и EXTI также собираются на L0 и G4 с поддерживаемой картой Flash. Часть дополнительных драйверов пока ограничена F4/F7/G0. См. [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств) и «Добавление нового МК».
 
 ---
 
@@ -1877,7 +1877,7 @@ if (saved != SysStatus::OK) {
 
 **Файлы:** `dac.hpp`, `dac.cpp` · **Подробнее:** [DAC.md](DAC.md)
 
-Подключение: `"drivers": ["DAC"]`. CH1 — PA4, CH2 — PA5 (при наличии).
+Подключение `"drivers": ["DAC"]` доступно на МК F4/F7/G0/L0/G4 с DAC1. У DAC1 CH1 — PA4, CH2 — PA5 при наличии. На G4 с DAC2 канал CH1 на PA6 задаётся через `DAC_Module::_2::instance`.
 
 ```cpp
 constinit DAC_Module output(DAC_Module::_1::instance, DAC_Module::CHANNEL::CH1);
@@ -1888,10 +1888,10 @@ if (output.SetUp() == SysInitStatus::InitOK) {
 output.DeInit();
 ```
 
-- `SetUp()` выбирает прямой 12-битный вывод с буфером, начальный код 0.
+- `SetUp()` выбирает прямой 12-битный вывод с буфером, начальный код 0. На G4 метод выбирает `HFSEL` по HCLK и ждёт `DACxRDY` до 2 мс с работающим SysTick.
 - `SetValue()`: `NotInit` до настройки / после `DeInit()`; `Error` при значении > 4095 (прежний код сохраняется); `OK` после одной записи в регистр. Время запуска/установления аналоговой части — по datasheet.
 - Повторный `SetUp()` требует `DeInit()`. `DeInit()` выключает только этот канал и сохраняет второй канал, тактирование и аналоговый режим вывода. Копирование/перемещение запрещены; деструктор ничего не делает.
-- У F410 есть только CH1; подключение модуля на МК без ЦАП — ошибка компиляции.
+- У F410 и части L0 есть только CH1. Подключение модуля на МК без ЦАП — ошибка компиляции.
 
 ---
 
