@@ -4,13 +4,18 @@
 #include "tim_defs.hpp"
 #undef TIM_DEFS_CPP
 
+// Each timer has one owner. SetUp and DeInit run serially in main.
+static uint32_t tim_used = 0;
+
 SysInitStatus TIM::Init()
 {
-	if (TIMx) return SysInitStatus::InitError;
+	const uint32_t owner = 1u << _instance.number;
+	if (TIMx || (tim_used & owner)) return SysInitStatus::InitError;
 	// Object-to-object binding cannot be read through TIM* during constinit.
 	if (_counter && (_counter == this || _counter->_instance.periph == _instance.periph
 		|| FindITR(GetTIMx(), _counter->GetTIMx()) < 0))
 		return SysInitStatus::InitError;
+	tim_used |= owner;
 	TIMx = reinterpret_cast<TIM_TypeDef*>(_instance.periph);
 	TIM_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
 	(void)*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg);
@@ -20,17 +25,19 @@ SysInitStatus TIM::Init()
 	const bool up_enabled = NVIC_GetEnableIRQ(_instance.irq_up) != 0;
 	const bool separate_cc = _instance.irq_cc != _instance.irq_up;
 	const bool cc_enabled = separate_cc && NVIC_GetEnableIRQ(_instance.irq_cc) != 0;
+	IIRQHandler* const update = separate_cc ? static_cast<IIRQHandler*>(&_update_irq) : this;
 	NVIC_DisableIRQ(_instance.irq_up);
 	if (separate_cc) NVIC_DisableIRQ(_instance.irq_cc);
-	bool registered = IRQ_Registry::Register(_instance.irq_up, this) == SysInitStatus::InitOK;
+	bool registered = IRQ_Registry::Register(_instance.irq_up, update) == SysInitStatus::InitOK;
 	if (registered && separate_cc
 		&& IRQ_Registry::Register(_instance.irq_cc, this) != SysInitStatus::InitOK) {
-		IRQ_Registry::Unregister(_instance.irq_up, this);
+		IRQ_Registry::Unregister(_instance.irq_up, update);
 		registered = false;
 	}
 	if (!registered) {
 		TIM_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
 		TIMx = nullptr;
+		tim_used &= ~owner;
 		if (up_enabled) NVIC_EnableIRQ(_instance.irq_up);
 		if (cc_enabled) NVIC_EnableIRQ(_instance.irq_cc);
 		return SysInitStatus::InitError;
@@ -86,6 +93,25 @@ SysInitStatus TIM::SetUp(uint32_t freq, void (*cb)(void), uint32_t arr)
 	return SysInitStatus::InitOK;
 }
 
+SysStatus TIM::SetFreq(uint32_t hz)
+{
+	if (!TIMx) return SysStatus::NotInit;
+	if (_mode == Mode::Step) return SetStepFreq(hz);
+	if (TIMx->CR1 & TIM_CR1_CEN) return SysStatus::Busy;
+	if (_mode == Mode::Encoder || _mode == Mode::Counter || _mode == Mode::StepPosition
+		|| (_slave_set && (TIMx->SMCR & TIM_SMCR_SMS) == static_cast<uint32_t>(SlaveMode::ExternalClock)))
+		return SysStatus::Error;
+	const uint32_t clock = *_instance.bus_clk;
+	const uint32_t rate = _mode == Mode::Quadrature ? clock / 2u : clock;
+	uint32_t ticks_per_second;
+	if (__builtin_mul_overflow(hz, TIMx->ARR + 1u, &ticks_per_second)
+		|| !ticks_per_second || ticks_per_second > rate) return SysStatus::Error;
+	const uint32_t divider = rate / ticks_per_second;
+	if (divider > 0x10000u) return SysStatus::Error;
+	TIMx->PSC = divider - 1u;
+	return SysStatus::OK;
+}
+
 SysInitStatus TIM::SetUpPWM(Channel ch, uint32_t value, void (*dma_callback)(void))
 {
 	const uint32_t i = static_cast<uint32_t>(ch);
@@ -108,7 +134,9 @@ SysInitStatus TIM::SetUpPWM(Channel ch, uint32_t value, void (*dma_callback)(voi
 	TIM_SET_BIT(ccmr, TIM_CCMR1_OC1PE << shift);
 	TIM_MODIFY_REG(TIMx->CCER, (TIM_CCER_CC1E | TIM_CCER_CC1P | TIM_CCER_CC1NP) << (i * 4U),
 		TIM_CCER_CC1E << (i * 4U));
+#if defined(TIM_BDTR_MOE)
 	if (_instance.has_bdtr) TIM_SET_BIT(TIMx->BDTR, TIM_BDTR_MOE);
+#endif
 	TIMx->SR = ~(TIM_SR_CC1IF << i);
 	_dma_cb[i] = dma_callback;
 	_pwm_channels |= static_cast<uint8_t>(1U << i);
@@ -155,7 +183,7 @@ SysInitStatus TIM::SetUpQuadrature(Channel a, Channel b, uint32_t freq,
 		return SysInitStatus::InitError;
 	}
 	// Use the counter's hardware range; no software extension or per-cycle IRQ.
-	const uint32_t counter_period = IS_TIM_32B_COUNTER_INSTANCE(_counter->GetTIMx())
+	const uint32_t counter_period = _counter->_instance.arr_max == UINT32_MAX
 		? UINT32_MAX : 0x10000U;
 	if (_counter->SetUpCounter(this, counter_period, cb) != SysInitStatus::InitOK) {
 		DeInit(); // Counter setup rolls back only its own failed acquisition.
@@ -177,7 +205,9 @@ SysInitStatus TIM::SetUpQuadrature(Channel a, Channel b, uint32_t freq,
 		_channels[i].ToPin().SetUp(PIN::TYPE::AF_PushPull, PIN::OUTPUT_SPEED::High);
 		TIM_SET_BIT(TIMx->CCER, TIM_CCER_CC1E << (i * 4U));
 	}
+#if defined(TIM_BDTR_MOE)
 	if (_instance.has_bdtr) TIM_SET_BIT(TIMx->BDTR, TIM_BDTR_MOE);
+#endif
 	_channels_used = static_cast<uint8_t>((1U << ai) | (1U << bi));
 	_quadrature_a = static_cast<uint8_t>(ai);
 	_quadrature_b = static_cast<uint8_t>(bi);
@@ -228,6 +258,7 @@ SysStatus TIM::GenPulse(int32_t cycles)
 
 SysInitStatus TIM::SetUpPulseBurst(Channel ch, uint32_t freq, uint32_t period, void (*cb)(void))
 {
+#if defined(IS_TIM_REPETITION_COUNTER_INSTANCE)
 	const uint32_t i = static_cast<uint32_t>(ch);
 	if (TIMx || i >= 4U || !IS_TIM_REPETITION_COUNTER_INSTANCE(GetTIMx())
 		|| period < 2U || !_channels[i].IsValid() || _channels[i].dma.HasSelection())
@@ -253,18 +284,25 @@ SysInitStatus TIM::SetUpPulseBurst(Channel ch, uint32_t freq, uint32_t period, v
 	_channels_used = static_cast<uint8_t>(1U << i);
 	_mode = Mode::Burst;
 	return SysInitStatus::InitOK;
+#else
+	(void)ch; (void)freq; (void)period; (void)cb;
+	return SysInitStatus::InitError;
+#endif
 }
 
 SysStatus TIM::RunPulses(uint32_t count)
 {
 	if (!TIMx) return SysStatus::NotInit;
+	if (_mode == Mode::Step)
+		return count <= INT32_MAX ? Move(static_cast<int32_t>(count)) : SysStatus::Error;
+#if defined(TIM_RCR_REP)
 	if (_mode != Mode::Burst) return SysStatus::Error;
 	if (TIMx->CR1 & TIM_CR1_CEN) return SysStatus::Busy;
 	if (!count) return SysStatus::OK;
 	uint32_t rcr_max = TIM_RCR_REP;
-#if defined(STM32G0)
-	// The shared CMSIS mask is 16 bits, but only TIM1 has a 16-bit RCR.
-	if (TIMx != TIM1) rcr_max = 0xFFU;
+#if defined(STM32G0) || defined(STM32G4)
+	// TIM15/16/17 have an 8-bit RCR despite the common CMSIS field mask.
+	if (_instance.number >= 15u && _instance.number <= 17u) rcr_max = UINT8_MAX;
 #endif
 	if (count - 1U > rcr_max) return SysStatus::Error;
 	TIMx->RCR = count - 1U;
@@ -273,15 +311,159 @@ SysStatus TIM::RunPulses(uint32_t count)
 	TIMx->SR = ~TIM_SR_UIF;
 	Start();
 	return SysStatus::OK;
+#else
+	(void)count;
+	return SysStatus::Error;
+#endif
 }
 
-int TIM::FindITR(TIM_TypeDef* source, TIM_TypeDef* slave)
+SysInitStatus TIM::SetUpStep(Channel ch, uint32_t freq, uint32_t high_us, PIN* dir)
 {
-	for (const auto& route : itr_table)
-		if (route.slave == slave)
-			for (int i = 0; i < 4; ++i)
-				if (route.source[i] == source) return i;
-	return -1;
+	const uint32_t i = static_cast<uint32_t>(ch);
+	if (TIMx || i >= _instance.channel_count || !_channels[i].IsValid()
+		|| _channels[i].dma.HasSelection() || !high_us || (dir && !dir->IsValid()))
+		return SysInitStatus::InitError;
+	const uint64_t high_ticks = (uint64_t(high_us) * *_instance.bus_clk + MHz - 1U) / MHz;
+	if (!high_ticks || high_ticks > _instance.arr_max) return SysInitStatus::InitError;
+
+	int forward = -1, feedback = -1;
+	if (_counter) {
+		if (_counter->TIMx || !_counter->_instance.channel_count
+			|| !IS_TIM_MASTER_INSTANCE(GetTIMx()) || !IS_TIM_SLAVE_INSTANCE(GetTIMx())
+			|| !IS_TIM_MASTER_INSTANCE(_counter->GetTIMx()) || !IS_TIM_SLAVE_INSTANCE(_counter->GetTIMx())
+			|| !IS_TIM_COUNTER_MODE_SELECT_INSTANCE(_counter->GetTIMx()))
+			return SysInitStatus::InitError;
+		forward = FindITR(GetTIMx(), _counter->GetTIMx());
+		feedback = FindITR(_counter->GetTIMx(), GetTIMx());
+		if (forward < 0 || feedback < 0) return SysInitStatus::InitError;
+	}
+	if (Init() != SysInitStatus::InitOK) return SysInitStatus::InitError;
+	_step_channel = static_cast<uint8_t>(i);
+	TIM_SET_BIT(TIMx->CR1, TIM_CR1_ARPE | TIM_CR1_URS);
+	*ccr(i) = static_cast<uint32_t>(high_ticks);
+	if (SetStepFreq(freq) != SysStatus::OK) { DeInit(); return SysInitStatus::InitError; }
+	if (_counter) {
+		if (_counter->Init() != SysInitStatus::InitOK) { DeInit(); return SysInitStatus::InitError; }
+		TIM_TypeDef* const position = _counter->TIMx;
+		position->ARR = _counter->_instance.arr_max;
+		position->CR2 = static_cast<uint32_t>(Trigger::OC1Ref);
+		position->SMCR = static_cast<uint32_t>(forward) | static_cast<uint32_t>(SlaveMode::ExternalClock);
+		_counter->_mode = Mode::StepPosition;
+		// CH1 compare takes place at the end of HIGH, even if STEP uses another channel.
+		TIMx->CCR1 = static_cast<uint32_t>(high_ticks);
+		TIMx->CR2 = static_cast<uint32_t>(Trigger::ComparePulse);
+		TIMx->SMCR = static_cast<uint32_t>(feedback);
+	}
+	SetStepOutput(TIM_CCMR1_OC1M_2); // Forced inactive. STEP starts LOW.
+	TIM_SET_BIT(TIMx->CCER, TIM_CCER_CC1E << (i * 4U));
+#if defined(TIM_BDTR_MOE)
+	if (_instance.has_bdtr) TIM_SET_BIT(TIMx->BDTR, TIM_BDTR_MOE);
+#endif
+	_channels[i].ToPin().SetUp(PIN::TYPE::AF_PushPull, PIN::OUTPUT_SPEED::High);
+	if (dir) dir->SetUp(PIN::TYPE::OUTPUT_PushPull);
+	_step_dir = dir;
+	_channels_used = static_cast<uint8_t>(1U << i);
+	_mode = Mode::Step;
+	return SysInitStatus::InitOK;
+}
+
+SysStatus TIM::SetStepFreq(uint32_t hz)
+{
+	if (!hz) return SysStatus::Error;
+	const uint32_t ticks = *_instance.bus_clk / hz;
+	if (!ticks) return SysStatus::Error;
+	uint32_t period = ticks;
+	uint32_t prescaler = 0;
+	if (ticks - 1U > _instance.arr_max) {
+		// Only a 16-bit ARR can be smaller than the requested uint32_t period.
+		prescaler = (ticks - 1U) >> 16U;
+		period = ticks / (prescaler + 1U);
+	}
+	if (period <= *ccr(_step_channel)) return SysStatus::Error;
+
+	// Block shadow loads across both writes. The counter continues running.
+	TIM_SET_BIT(TIMx->CR1, TIM_CR1_UDIS);
+	TIMx->PSC = prescaler;
+	TIMx->ARR = period - 1U;
+	TIM_CLEAR_BIT(TIMx->CR1, TIM_CR1_UDIS);
+	return SysStatus::OK;
+}
+
+void TIM::SetStepOutput(uint32_t mode)
+{
+	const uint32_t shift = (_step_channel & 1U) * 8U;
+	volatile uint32_t& reg = _step_channel < 2U ? TIMx->CCMR1 : TIMx->CCMR2;
+	TIM_MODIFY_REG(reg, TIM_CCMR1_OC1M << shift, mode << shift);
+}
+
+bool TIM::StepRunning() const
+{
+	if (_mode != Mode::Step || !(TIMx->CR1 & TIM_CR1_CEN)) return false;
+	if (!_counter || !(TIMx->SMCR & TIM_SMCR_SMS)) return true;
+	return !(_counter->TIMx->SR & TIM_SR_CC1IF);
+}
+
+int32_t TIM::GetPosition() const
+{
+	if (_mode != Mode::Step || !_counter) return 0;
+	const uint32_t count = _counter->TIMx->CNT;
+	return _counter->_instance.arr_max == UINT32_MAX
+		? static_cast<int32_t>(count) : static_cast<int16_t>(count);
+}
+
+SysStatus TIM::StartStep(bool reverse)
+{
+	if (!TIMx) return SysStatus::NotInit;
+	if (_mode != Mode::Step) return SysStatus::Error;
+	if (StepRunning()) return SysStatus::Busy;
+	LaunchStep(reverse, false, 0);
+	return SysStatus::OK;
+}
+
+SysStatus TIM::Move(int32_t steps)
+{
+	if (!TIMx) return SysStatus::NotInit;
+	if (_mode != Mode::Step || !_counter) return SysStatus::Error;
+	if (StepRunning()) return SysStatus::Busy;
+	if (!steps) return SysStatus::OK;
+	const uint32_t span = static_cast<uint32_t>(steps);
+	const uint32_t mask = _counter->_instance.arr_max;
+	if ((steps < 0 ? 0U - span : span) > mask) return SysStatus::Error;
+	LaunchStep(steps < 0, true, (_counter->TIMx->CNT + span) & mask);
+	return SysStatus::OK;
+}
+
+void TIM::LaunchStep(bool reverse, bool relative, uint32_t target)
+{
+	TIM_CLEAR_BIT(TIMx->CR1, TIM_CR1_CEN);
+	if (_step_dir) *_step_dir = reverse;
+	if (_counter) {
+		TIM_TypeDef* const position = _counter->TIMx;
+		TIM_MODIFY_REG(position->CR1, TIM_CR1_CEN | TIM_CR1_DIR, reverse ? TIM_CR1_DIR : 0U);
+		// Arm the gate without changing the saved CNT or waiting for an IRQ.
+		position->CCMR1 = TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_0; // Forced active.
+		if (relative) {
+			position->CCR1 = target;
+			position->CCMR1 = TIM_CCMR1_OC1M_1; // Inactive on match.
+			position->SR = ~TIM_SR_CC1IF;
+		}
+		TIM_MODIFY_REG(TIMx->SMCR, TIM_SMCR_SMS,
+			relative ? static_cast<uint32_t>(SlaveMode::Gated) : 0U);
+	}
+	SetStepOutput(TIM_CCMR1_OC1M_2);
+	TIMx->EGR = TIM_EGR_UG;
+	// Start in the LOW phase, so arming or reloading never makes a STEP edge.
+	TIMx->CNT = *ccr(_step_channel);
+	TIMx->SR = 0;
+	SetStepOutput(TIM_CCMR1_OC1M_2 | TIM_CCMR1_OC1M_1); // PWM1.
+	if (_counter) TIM_SET_BIT(_counter->TIMx->CR1, TIM_CR1_CEN);
+	TIM_SET_BIT(TIMx->CR1, TIM_CR1_CEN);
+}
+
+void TIM::StopStep()
+{
+	TIM_CLEAR_BIT(TIMx->CR1, TIM_CR1_CEN);
+	SetStepOutput(TIM_CCMR1_OC1M_2);
 }
 
 bool TIM::CanUseSource(const TIM* source) const
@@ -299,7 +481,7 @@ SysInitStatus TIM::SetUpSlave(TIM* source, SlaveMode mode)
 	const int itr = FindITR(source->TIMx, TIMx);
 	if (itr < 0) return SysInitStatus::InitError;
 	TIM_MODIFY_REG(TIMx->SMCR, TIM_SMCR_TS | TIM_SMCR_SMS,
-		(static_cast<uint32_t>(itr) << TIM_SMCR_TS_Pos) | sms);
+		static_cast<uint32_t>(itr) | sms);
 	_slave_set = true;
 	return SysInitStatus::InitOK;
 }
@@ -326,7 +508,7 @@ SysInitStatus TIM::SetUpCounter(TIM* source, uint32_t period, void (*cb)(void))
 	}
 	TIMx->ARR = period - 1U;
 	TIM_MODIFY_REG(TIMx->SMCR, TIM_SMCR_TS | TIM_SMCR_SMS,
-		(static_cast<uint32_t>(itr) << TIM_SMCR_TS_Pos)
+		static_cast<uint32_t>(itr)
 		| static_cast<uint32_t>(SlaveMode::ExternalClock));
 	_channels_used = 1U;
 	_cc_cb[0] = cb;
@@ -448,7 +630,7 @@ SysStatus TIM::SetCCR(Channel ch, uint32_t value)
 {
 	if (!TIMx) return SysStatus::NotInit;
 	const uint32_t i = static_cast<uint32_t>(ch);
-	if (i >= _instance.channel_count || !(_pwm_channels & (1U << i)) || value > GetPeriod()) return SysStatus::Error;
+	if (!HasPWM(i) || value > TIMx->ARR + 1U) return SysStatus::Error;
 	if (_dma_status[i] == SysStatus::Busy) return SysStatus::Busy;
 	*ccr(i) = value;
 	return SysStatus::OK;
@@ -457,10 +639,19 @@ SysStatus TIM::SetCCR(Channel ch, uint32_t value)
 SysStatus TIM::SetDuty(Channel ch, uint32_t percent)
 {
 	if (!TIMx) return SysStatus::NotInit;
+	const uint32_t i = static_cast<uint32_t>(ch);
+	if (!HasPWM(i)) return SysStatus::Error;
+	if (_dma_status[i] == SysStatus::Busy) return SysStatus::Busy;
 	if (percent > 100U) percent = 100U;
-	const uint32_t period = GetPeriod();
-	// Exact floor(period*percent/100), without a wide multiply/divide or overflow.
-	return SetCCR(ch, (period / 100U) * percent + ((period % 100U) * percent) / 100U);
+	const uint32_t period = TIMx->ARR + 1U;
+	if (period <= UINT32_MAX / 100U) {
+		*ccr(i) = (period * percent) / 100U;
+	} else {
+		// Split the calculation only when the period could overflow a product.
+		const uint32_t hundreds = period / 100U;
+		*ccr(i) = hundreds * percent + ((period - hundreds * 100U) * percent) / 100U;
+	}
+	return SysStatus::OK;
 }
 
 uint32_t TIM::GetCapture(Channel ch) const
@@ -470,15 +661,24 @@ uint32_t TIM::GetCapture(Channel ch) const
 	return *ccr(i);
 }
 
+void TIM::HandleUpdateIRQ()
+{
+	if (!(TIMx->SR & TIMx->DIER & TIM_SR_UIF)) return;
+	TIMx->SR = ~TIM_SR_UIF;
+	if (_update_cb) _update_cb();
+}
+
 void TIM::HandleIRQ()
 {
-	if (!TIMx) return;
 	constexpr uint32_t events = TIM_SR_UIF | TIM_SR_CC1IF | TIM_SR_CC2IF | TIM_SR_CC3IF | TIM_SR_CC4IF;
-	const uint32_t sr = TIMx->SR & TIMx->DIER & events;
+	uint32_t sr = TIMx->SR & TIMx->DIER & events;
+	if ((sr & TIM_SR_UIF) && _instance.irq_up != _instance.irq_cc) sr &= ~TIM_SR_UIF;
+	if (!sr) return;
 	// Acknowledge enabled events only. Capture callbacks notify; CCR is read
 	// directly by GetCapture, with no RAM snapshot or hidden data access here.
 	TIMx->SR = ~sr;
 	if ((sr & TIM_SR_UIF) && _update_cb) _update_cb();
+	if (!(sr & ~TIM_SR_UIF)) return;
 	if ((sr & TIM_SR_CC1IF) && _mode == Mode::Counter) {
 		// Disarm first: no callback replacement or repeated completion on wrap.
 		TIM_CLEAR_BIT(TIMx->DIER, TIM_DIER_CC1IE);
@@ -520,11 +720,7 @@ SysInitStatus TIM::SetUpDMA(uint32_t ch)
 	}
 	_dma_status[ch] = SysStatus::OK;
 	TIM_SET_BIT(TIMx->CR2, TIM_CR2_CCDS); // All CC DMA requests are generated on Update.
-	dma->Enable_IRQ(DMA_Sx::IRQ::TC);
-	dma->Enable_IRQ(DMA_Sx::IRQ::TE);
-#if defined(STM32F4) || defined(STM32F7)
-	dma->Enable_IRQ(DMA_Sx::IRQ::DME);
-#endif
+	NVIC_EnableIRQ(irq);
 	return SysInitStatus::InitOK;
 }
 
@@ -548,19 +744,18 @@ SysStatus TIM::StartDMA(Channel ch, const void* data, uint32_t len, DMA_Sx::SIZE
 		|| (reinterpret_cast<uintptr_t>(data) & (bytes - 1U))) return SysStatus::Error;
 	if (_dma_status[i] == SysStatus::Busy) return SysStatus::Busy;
 	DMA_Sx* const dma = &_channels[i].dma;
-	if (dma->SetMemAddr(reinterpret_cast<uint32_t>(data)) != SysStatus::OK
-		|| dma->SetCount(len) != SysStatus::OK) return SysStatus::Error;
-	dma->ClearFlags();
+	if (dma->IsEnabled()) return SysStatus::Busy;
+	constexpr uint32_t irqs = static_cast<uint32_t>(DMA_Sx::IRQ::TC) | static_cast<uint32_t>(DMA_Sx::IRQ::TE)
+#if defined(STM32F4) || defined(STM32F7)
+		| static_cast<uint32_t>(DMA_Sx::IRQ::DME)
+#endif
+		;
+	dma->PrepareTransfer(reinterpret_cast<uint32_t>(data), len, ENABLE, irqs);
 #if defined(STM32F7)
 	if (_cache_policy == System::CachePolicy::Cacheable) System::CacheClean(data, len * bytes);
 #endif
 	_dma_error[i] = false;
-	dma->Enable_IRQ(DMA_Sx::IRQ::TE, false);
-#if defined(STM32F4) || defined(STM32F7)
-	dma->Enable_IRQ(DMA_Sx::IRQ::DME, false);
-#endif
 	_dma_status[i] = SysStatus::Busy;
-	__DMB();
 	dma->Stream_EN(ENABLE); // Arm DMA before allowing this channel's requests.
 	TIM_SET_BIT(TIMx->DIER, TIM_DIER_CC1DE << i);
 	return SysStatus::OK;
@@ -599,7 +794,7 @@ void TIM::DeInit()
 	if (!TIMx) return;
 	TIMx->DIER = 0;
 	Stop();
-	if (_mode == Mode::Quadrature) _counter->DeInit();
+	if (_mode == Mode::Quadrature || (_mode == Mode::Step && _counter)) _counter->DeInit();
 	for (uint32_t i = 0; i < 4; ++i) {
 		if (!DmaOwned(i)) continue;
 		DMA_Sx* const dma = &_channels[i].dma;
@@ -620,11 +815,13 @@ void TIM::DeInit()
 		} else NVIC_ClearPendingIRQ(irq);
 	}
 	const IRQn_Type irqs[2] = {_instance.irq_up, _instance.irq_cc};
+	const bool separate_cc = irqs[0] != irqs[1];
 	for (unsigned i = 0; i < 2; ++i) {
-		if (i && irqs[i] == irqs[0]) continue;
+		if (i && !separate_cc) continue;
 		const bool enabled = NVIC_GetEnableIRQ(irqs[i]) != 0;
 		NVIC_DisableIRQ(irqs[i]);
-		IRQ_Registry::Unregister(irqs[i], this);
+		IIRQHandler* const handler = !i && separate_cc ? static_cast<IIRQHandler*>(&_update_irq) : this;
+		IRQ_Registry::Unregister(irqs[i], handler);
 		if (IRQ_Registry::HasHandlers(irqs[i])) {
 			if (enabled) NVIC_EnableIRQ(irqs[i]);
 		} else NVIC_ClearPendingIRQ(irqs[i]);
@@ -632,6 +829,7 @@ void TIM::DeInit()
 	TIM_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
 	TIM_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
 	TIM_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
+	tim_used &= ~(1u << _instance.number);
 	_channels_used = _pwm_channels = _capture_channels = 0;
 	_update_cb = nullptr;
 	for (unsigned i = 0; i < 4; ++i) {
@@ -643,6 +841,8 @@ void TIM::DeInit()
 	_mode = Mode::Base;
 	_slave_set = _opm_set = false;
 	_quadrature_a = _quadrature_b = 0;
+	_step_channel = 0;
+	_step_dir = nullptr;
 	_master = nullptr;
 	TIMx = nullptr;
 }

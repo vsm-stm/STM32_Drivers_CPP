@@ -145,7 +145,7 @@ and [TIM channel IRQs without pins](TIM.md#several-channel-interrupts-without-gp
 | [UART.md](UART.md) | `USART`: blocking/IRQ/DMA, packet reception on line IDLE |
 | [SPI.md](SPI.md) | `SPI`: master/slave, software/hardware NSS, DMA, `Process()` |
 | [I2C.md](I2C.md) | master, blocking/IRQ/DMA, callbacks, STOP handling, application recovery |
-| [TIM.md](TIM.md) | common TIM: PWM/capture, encoder, pulse measurement, ITR, pulse series |
+| [TIM.md](TIM.md) | common TIM: PWM/capture, encoder, pulse measurement, ITR, pulse series, STEP/DIR |
 | [Modbus.md](Modbus.md) | RS-485 transport, CRC, frame formats, IDLE limits |
 | [RTC.md](RTC.md) | `RTC_cl`: calendar, WakeUp timer, alarms, timestamp, calibration |
 | [EXTI.md](EXTI.md) | external GPIO interrupts, inherited callback, shared-vector limits |
@@ -747,6 +747,8 @@ SysStatus state = spi.Process();   // Busy until the last frame has left the wir
 
 **Files:** `tim.hpp`, `tim.cpp`, `tim_defs.hpp` · **Details:** [TIM.md](TIM.md)
 
+TIM supports F4/F7/G0/L0/G4. In [STEP/DIR mode](TIM.md#stepdir-with-live-speed-changes), `SetFreq(hz)` updates the rate during continuous motion or signed relative moves. An optional second TIM tracks the position and stops relative moves in hardware. In the other frequency-adjustable modes, `SetFreq(hz)` changes the prescaler while stopped, keeping ARR and CCR.
+
 One `TIM` class owns the counter base and configures each channel independently. Pins and optional DMA come from up to four constructor bindings `{pin, dma}`. There are no separate `TIM_PWM`/`PeriodicIRQ`/`InputCapture` classes, no `Output` objects and no `AttachDMA()` (the old classes remain as comments in `tim.hpp`/`tim.cpp`).
 
 ### Base, PWM and compare
@@ -1111,7 +1113,7 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | [UART.md](UART.md) | `USART`: блокирующий/IRQ/DMA, приём пакетов по паузе IDLE |
 | [SPI.md](SPI.md) | `SPI`: master/slave, программный/аппаратный NSS, DMA, `Process()` |
 | [I2C.md](I2C.md) | master, блокирующий/IRQ/DMA, callback, обработка STOP, восстановление шины приложением |
-| [TIM.md](TIM.md) | общий TIM: PWM/захват, энкодер, измерение импульса, ITR, серии импульсов |
+| [TIM.md](TIM.md) | общий TIM: PWM/захват, энкодер, измерение импульса, ITR, серии импульсов, STEP/DIR |
 | [Modbus.md](Modbus.md) | транспорт RS-485, CRC, форматы кадра, ограничения IDLE |
 | [RTC.md](RTC.md) | `RTC_cl`: календарь, таймер пробуждения, будильники, timestamp, калибровка |
 | [EXTI.md](EXTI.md) | внешние прерывания GPIO, callback через наследование, ограничения общих векторов |
@@ -1713,6 +1715,8 @@ SysStatus state = spi.Process();   // Busy, пока последний кадр
 ## 9. TIM
 
 **Файлы:** `tim.hpp`, `tim.cpp`, `tim_defs.hpp` · **Подробнее:** [TIM.md](TIM.md)
+
+TIM поддерживает F4/F7/G0/L0/G4. В [режиме STEP/DIR](TIM.md#stepdir-со-сменой-скорости-на-ходу) `SetFreq(hz)` меняет скорость на ходу при непрерывном и относительном движении. Необязательный второй TIM ведёт счёт координаты и аппаратно завершает относительные перемещения. В остальных режимах с настройкой частоты `SetFreq(hz)` меняет предделитель остановленного таймера, сохраняя ARR и CCR.
 
 Один класс `TIM` владеет базой счётчика и независимо настраивает каждый канал. Выводы и необязательные DMA задаются до четырьмя привязками `{вывод, dma}` в конструкторе. Отдельных классов `TIM_PWM`/`PeriodicIRQ`/`InputCapture`, объектов `Output` и `AttachDMA()` нет (старые классы оставлены комментариями в `tim.hpp`/`tim.cpp`).
 
