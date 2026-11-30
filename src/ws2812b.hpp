@@ -3,7 +3,7 @@
 
 #include <cstdint>
 #include <cstddef>
-#include <algorithm>
+#include <type_traits>
 
 // ---------------------------------------------------------------------------
 // RGB color
@@ -67,9 +67,10 @@ inline RGB FromHSV(uint8_t h, uint8_t s, uint8_t v)
 }
 
 // ---------------------------------------------------------------------------
-// WS2812B_Strip<N_LEDS>
+// WS2812B_Strip<N_LEDS, RESET_SLOTS, CCRValue>
 //
-// Manages a uint16_t CCR buffer for DMA-driven PWM output.
+// Manages a CCR buffer for DMA-driven PWM output. Use uint16_t (default)
+// for a 16-bit TIM and uint32_t for a 32-bit TIM.
 //
 // Buffer layout:
 //   [0 .. N_LEDS*24 - 1]  — pixel data: N_LEDS × 24 CCR values (GRB, MSB first)
@@ -85,9 +86,12 @@ inline RGB FromHSV(uint8_t h, uint8_t s, uint8_t v)
 //   // TC releases the source buffer; the last CCR preload is applied later.
 // ---------------------------------------------------------------------------
 
-template<size_t N_LEDS, size_t RESET_SLOTS = 40>
+template<size_t N_LEDS, size_t RESET_SLOTS = 40, typename CCRValue = uint16_t>
 class WS2812B_Strip
 {
+	static_assert(std::is_same_v<CCRValue, uint16_t> || std::is_same_v<CCRValue, uint32_t>,
+		"WS2812B: CCR buffer elements must be uint16_t or uint32_t");
+
 public:
 	static constexpr size_t BUF_SIZE = N_LEDS * 24u + RESET_SLOTS;
 
@@ -95,7 +99,7 @@ public:
 	 * @param ccr_one   CCR value for a "1" bit (≈ 2/3 of ARR+1).
 	 * @param ccr_zero  CCR value for a "0" bit (≈ 1/3 of ARR+1).
 	 */
-	WS2812B_Strip(uint16_t ccr_one, uint16_t ccr_zero)
+	WS2812B_Strip(CCRValue ccr_one, CCRValue ccr_zero)
 		: _one(ccr_one), _zero(ccr_zero)
 	{
 		// _buf is zero-initialised (static or value-init) — reset trailer is
@@ -110,7 +114,7 @@ public:
 	/** Set one LED by index (0-based). */
 	void SetPixel(size_t idx, RGB c) {
 		if (idx >= N_LEDS) return;
-		uint16_t* p = _buf + idx * 24u;
+		CCRValue* p = _buf + idx * 24u;
 		EncodeByte(p,       c.g);   // WS2812B wire order: G R B
 		EncodeByte(p +  8u, c.r);
 		EncodeByte(p + 16u, c.b);
@@ -158,27 +162,27 @@ public:
 	// -----------------------------------------------------------------------
 
 	/** Raw CCR buffer — pass to TIM::SendDMA(channel, Data(), Len()). */
-	const uint16_t* Data() const { return _buf; }
+	const CCRValue* Data() const { return _buf; }
 
-	/** Number of uint16_t elements in the buffer (DMA transfer count). */
+	/** Number of CCR elements in the buffer (DMA transfer count). */
 	static constexpr size_t Len() { return BUF_SIZE; }
 
 	/** Number of LEDs managed by this strip. */
 	static constexpr size_t Size() { return N_LEDS; }
 
 	/** Update CCR values for "1" and "0" bits (call after re-configuring the timer). */
-	void SetCCR(uint16_t ccr_one, uint16_t ccr_zero) {
+	void SetCCR(CCRValue ccr_one, CCRValue ccr_zero) {
 		_one = ccr_one; _zero = ccr_zero;
 	}
 
 private:
-	void EncodeByte(uint16_t* dst, uint8_t byte) {
+	void EncodeByte(CCRValue* dst, uint8_t byte) {
 		for (int bit = 7; bit >= 0; --bit)
 			*dst++ = (byte >> bit) & 1u ? _one : _zero;
 	}
 
-	uint16_t _one, _zero;
-	uint16_t _buf[BUF_SIZE] = {};
+	CCRValue _one, _zero;
+	CCRValue _buf[BUF_SIZE] = {};
 };
 
 #endif // WS2812B_HPP

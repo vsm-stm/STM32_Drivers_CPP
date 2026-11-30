@@ -259,7 +259,7 @@ Other included types: sin/cos and sqrt also expose q15/q31; atan2 exposes f32/q1
 
 ### WS2812B pixels, ranges, brightness and DMA data
 
-ws2812b.hpp is a header helper used with TIM; there is no separate WS2812B CMake module. It encodes pixels into uint16_t CCR values, not GPIO writes. At 800 kHz, choose actual timer-period-dependent CCR values; 40 reset slots represent 50 us before accounting for transfer tails. SetCCR changes future encoding constants; re-encode pixels afterwards. Do not mutate the strip while TIM DMA reads its buffer. DMA TC releases the source but does not mean the last PWM period or LED reset has finished. F7 DMA placement/cache-line ownership is the same contract as TIM.md. N_LEDS must be positive and Len must fit the DMA count.
+`ws2812b.hpp` encodes pixels into CCR values for TIM DMA. Enable the `TIM` module to send the buffer. `WS2812B_Strip<N>` uses `uint16_t` elements. For a 32-bit timer, use `WS2812B_Strip<N, reset_slots, uint32_t>`. Pass `Data()` and `Len()` to `TIM::SendDMA()`. Choose CCR values for the actual timer period and reset slots for the strip's reset time. At 800 kHz, 40 slots represent 50 µs. Re-encode the pixels after changing `SetCCR()`. Keep the buffer unchanged until DMA TC. Before starting another frame, let the last PWM periods and the LED reset interval finish. For F7 buffer placement and cache-line ownership, see [TIM.md](TIM.md). Use a positive `N_LEDS` and keep `Len()` within the DMA transfer count.
 
 ```cpp
 #include "ws2812b.hpp"
@@ -556,7 +556,7 @@ float ControllerExample() {
 
 ### WS2812B: пиксели, диапазоны, яркость и данные для DMA
 
-ws2812b.hpp — заголовочная утилита для TIM; отдельного CMake-модуля WS2812B нет. Она кодирует пиксели в uint16_t значения CCR, а не пишет GPIO. Для 800 кГц выберите CCR по фактическому периоду таймера; 40 reset slots соответствуют 50 мкс без учёта хвоста передачи. SetCCR меняет константы для будущего кодирования — после него пиксели нужно перекодировать. Нельзя менять strip, пока TIM DMA читает буфер. DMA TC освобождает источник, но не означает завершения последнего PWM-периода или reset светодиодов. Для F7 действуют размещение и владение cache lines из TIM.md. N_LEDS должен быть положительным, Len — помещаться в DMA count.
+`ws2812b.hpp` кодирует пиксели в значения CCR для TIM DMA. Для отправки буфера подключите модуль `TIM`. `WS2812B_Strip<N>` хранит элементы `uint16_t`. Для 32-битного таймера используйте `WS2812B_Strip<N, reset_slots, uint32_t>`. Передайте `Data()` и `Len()` в `TIM::SendDMA()`. Значения CCR выберите по фактическому периоду таймера, а количество слотов — по нужной reset-паузе. При 800 кГц 40 слотов соответствуют 50 мкс. После изменения `SetCCR()` заново закодируйте пиксели. Сохраняйте буфер до DMA TC, а перед следующим кадром дождитесь окончания PWM и reset-паузы. Для размещения буфера и работы с кешем F7 см. [TIM.md](TIM.md). Задайте положительное `N_LEDS` и следите, чтобы `Len()` помещалась в счётчик DMA.
 
 ```cpp
 #include "ws2812b.hpp"

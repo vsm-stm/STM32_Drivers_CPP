@@ -1,6 +1,40 @@
 // STM32L0 regular ADC inputs and register encodings.
 
-enum class Trigger : uint8_t { EXTI11 = 7, None = 0xFF };
+enum class Trigger : uint8_t {
+	TIM6_TRGO = 0, TIM21_CC2 = 1, TIM2_TRGO = 2, TIM2_CC4 = 3,
+	TIM22_TRGO = 4, TIM2_CC3 = 5, TIM3_TRGO = 6, EXTI11 = 7,
+	TIM21_TRGO = 4 | (1u << 3), // Category 1 routes selector 4 to TIM21.
+	None = 0xFF
+};
+
+private:
+static constexpr uintptr_t TriggerTimerBase(Trigger source)
+{
+	switch (source) {
+#if defined(TIM6_BASE)
+	case Trigger::TIM6_TRGO: return TIM6_BASE;
+#endif
+	case Trigger::TIM21_CC2: return TIM21_BASE;
+#if defined(STM32L010x4) || defined(STM32L011xx) || defined(STM32L021xx)
+	case Trigger::TIM21_TRGO: return TIM21_BASE;
+#elif defined(TIM22_BASE)
+	case Trigger::TIM22_TRGO: return TIM22_BASE;
+#endif
+	case Trigger::TIM2_TRGO:
+	case Trigger::TIM2_CC4:
+#if !defined(STM32L010x4) && !defined(STM32L051xx) && !defined(STM32L052xx) && \
+	!defined(STM32L053xx) && !defined(STM32L062xx) && !defined(STM32L063xx)
+	case Trigger::TIM2_CC3:
+#endif
+		return TIM2_BASE;
+#if defined(TIM3_BASE)
+	case Trigger::TIM3_TRGO: return TIM3_BASE;
+#endif
+	default: return 0;
+	}
+}
+
+public:
 
 enum class SMPL : uint8_t {
 	CYC_1_5, CYC_3_5, CYC_7_5, CYC_12_5, CYC_19_5, CYC_39_5, CYC_79_5, CYC_160_5,

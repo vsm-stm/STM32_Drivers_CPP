@@ -5,11 +5,7 @@
 #include "gpio.hpp"
 #include "irq_registry.hpp"
 #include "dma.hpp"
-#if defined(STM32L0) || defined(STM32G4)
-class TIM; // Timer-trigger integration depends on the TIM port.
-#else
 #include "tim.hpp"
-#endif
 
 // Change here and rebuild this driver and its consumers.
 #ifndef ADC_USE_ATOMIC
@@ -160,12 +156,13 @@ public:
 	/**
 	 * @brief Bind ADC, conversion policy, optional DMA and trigger once.
 	 * Construction performs no hardware access. SetUp acquires/registers DMA.
-	 * A timer source requires the matching, externally configured TIM; EXTI11
-	 * uses no TIM pointer. ADC does not configure timer frequency, TRGO or CCx.
+	 * A timer source requires the matching, externally configured TIM. EXTI
+	 * uses no TIM pointer. Set the timer frequency and TRGO or CCx before ADC SetUp.
 	 * Start arms ADC/DMA before starting this TIM; Stop stops it. Bindings survive
 	 * DeInit. Continuous plus any trigger is rejected during constant initialization.
 	 * DMA is owned internally: F4/F7/L0 named Req; G0/G4 physical channel.
-	 * On L0/G4 use a null TIM pointer; software and EXTI triggers are available.
+	 * On L0/G4 the selected timer must exist on the device. G4 sources also
+	 * depend on the ADC group (ADC1/2 or ADC3/4/5).
 	 * cache_policy defaults to Cacheable (any buffer); NonCacheable skips cache
 	 * calls for every DMA buffer/half. Caller guarantees DTCM/non-cacheable MPU RAM.
 	 * ADC_USE_ATOMIC: ordinary (0, default) or ST atomic (1) control updates.
@@ -179,9 +176,7 @@ public:
 #else
 		  _dma(dma),
 #endif
-#if !defined(STM32L0) && !defined(STM32G4)
 		  _timer(timer),
-#endif
 		  _trigger(source), _dma_irq(*this)
     {
         if (!DMA_Sx::RouteMatches(dma, instance.periph, DMA_Sx::DIR::From_Per))
@@ -191,16 +186,18 @@ public:
         if (conversion == Conversion::Continuous && source != Trigger::None)
             STM32_CONFIG_ERROR("ADC: continuous conversion cannot use a trigger");
 #if defined(STM32G4)
-        if (timer) STM32_CONFIG_ERROR("ADC: TIM triggers are unavailable on G4");
-        if (source != Trigger::None
-            && source != (instance.common == ADC12_COMMON_BASE ? Trigger::EXTI11 : Trigger::EXTI2))
-            STM32_CONFIG_ERROR("ADC: use EXTI11 for ADC1/2 or EXTI2 for ADC3/4/5");
-#elif defined(STM32L0)
-        if (timer || (source != Trigger::None && source != Trigger::EXTI11))
-            STM32_CONFIG_ERROR("ADC: L0 supports software start and EXTI11");
+        if (!TriggerMatchesGroup(source, instance))
+            STM32_CONFIG_ERROR("ADC: trigger is unavailable for this G4 ADC group");
+        const bool timer_trigger = source != Trigger::None
+            && source != Trigger::EXTI11 && source != Trigger::EXTI2;
 #else
-        if ((source != Trigger::None && source != Trigger::EXTI11) != (timer != nullptr))
+        const bool timer_trigger = source != Trigger::None && source != Trigger::EXTI11;
+#endif
+        if (timer_trigger != (timer != nullptr))
             STM32_CONFIG_ERROR("ADC: timer pointer is required only for a timer trigger");
+#if defined(STM32L0) || defined(STM32G4)
+        if (timer_trigger && !TriggerTimerBase(source))
+            STM32_CONFIG_ERROR("ADC: timer trigger is unavailable on this device");
 #endif
     }
 	ADC_N() = delete;
@@ -381,9 +378,7 @@ private:
 	ADC_TypeDef* ADCx = nullptr; ///< Register cache and setup state.
 	const Conversion _conversion;
 	DMA_Sx _dma; ///< Empty constructor selection means capture without DMA.
-#if !defined(STM32L0) && !defined(STM32G4)
 	TIM* const _timer;
-#endif
 	const Trigger _trigger;
 	uint16_t* _buf = nullptr;
 #if defined(STM32F7)

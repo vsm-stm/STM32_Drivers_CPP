@@ -1,6 +1,79 @@
 // STM32G4 regular ADC inputs and register encodings.
 
-enum class Trigger : uint8_t { EXTI11 = 6, EXTI2 = 5, None = 0xFF };
+private:
+// RM0440, regular triggers. Group-specific values carry a tag above EXTSEL.
+static constexpr uint8_t TriggerADC12 = 1u << 5;
+static constexpr uint8_t TriggerADC345 = 1u << 6;
+
+public:
+enum class Trigger : uint8_t {
+	TIM1_CC1 = TriggerADC12 | 0, TIM1_CC2 = TriggerADC12 | 1, TIM1_CC3 = 2,
+	TIM2_CC2 = TriggerADC12 | 3, TIM3_TRGO = 4, TIM4_CC4 = TriggerADC12 | 5,
+	EXTI11 = 6, TIM8_TRGO = 7, TIM1_TRGO = 9, TIM2_TRGO = 11, TIM4_TRGO = 12,
+	TIM6_TRGO = 13, TIM15_TRGO = 14, TIM3_CC4 = TriggerADC12 | 15,
+	TIM20_TRGO = 16, TIM20_CC1 = 18, TIM20_CC2 = TriggerADC12 | 19,
+	TIM20_CC3 = TriggerADC12 | 20, TIM7_TRGO = 30,
+	TIM3_CC1 = TriggerADC345 | 0, TIM2_CC3 = TriggerADC345 | 1,
+	TIM8_CC1 = TriggerADC345 | 3, EXTI2 = 5, TIM4_CC1 = TriggerADC345 | 6,
+	TIM2_CC1 = TriggerADC345 | 15,
+	None = 0xFF
+};
+
+private:
+static constexpr bool TriggerMatchesGroup(Trigger source, const Instance& instance)
+{
+	if (source == Trigger::None) return true;
+	const bool adc12 = instance.common == ADC12_COMMON_BASE;
+	const uint8_t tag = adc12 ? TriggerADC345 : TriggerADC12;
+	return source != (adc12 ? Trigger::EXTI2 : Trigger::EXTI11)
+		&& !(static_cast<uint8_t>(source) & tag);
+}
+
+static constexpr uintptr_t TriggerTimerBase(Trigger source)
+{
+	switch (source) {
+	case Trigger::TIM1_CC1:
+	case Trigger::TIM1_CC2:
+	case Trigger::TIM1_CC3:
+	case Trigger::TIM1_TRGO: return TIM1_BASE;
+	case Trigger::TIM2_CC1:
+	case Trigger::TIM2_CC2:
+	case Trigger::TIM2_CC3:
+	case Trigger::TIM2_TRGO: return TIM2_BASE;
+#if defined(TIM3_BASE)
+	case Trigger::TIM3_CC1:
+	case Trigger::TIM3_CC4:
+	case Trigger::TIM3_TRGO: return TIM3_BASE;
+#endif
+#if defined(TIM4_BASE)
+	case Trigger::TIM4_CC1:
+	case Trigger::TIM4_CC4:
+	case Trigger::TIM4_TRGO: return TIM4_BASE;
+#endif
+#if defined(TIM6_BASE)
+	case Trigger::TIM6_TRGO: return TIM6_BASE;
+#endif
+#if defined(TIM7_BASE)
+	case Trigger::TIM7_TRGO: return TIM7_BASE;
+#endif
+#if defined(TIM8_BASE)
+	case Trigger::TIM8_CC1:
+	case Trigger::TIM8_TRGO: return TIM8_BASE;
+#endif
+#if defined(TIM15_BASE)
+	case Trigger::TIM15_TRGO: return TIM15_BASE;
+#endif
+#if defined(TIM20_BASE)
+	case Trigger::TIM20_CC1:
+	case Trigger::TIM20_CC2:
+	case Trigger::TIM20_CC3:
+	case Trigger::TIM20_TRGO: return TIM20_BASE;
+#endif
+	default: return 0;
+	}
+}
+
+public:
 
 enum class CH_SMPL : uint8_t {
 	CYC_2_5, CYC_6_5, CYC_12_5, CYC_24_5, CYC_47_5, CYC_92_5, CYC_247_5, CYC_640_5,

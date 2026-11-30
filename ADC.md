@@ -202,18 +202,18 @@ protected:
 | Trigger | Preparation |
 | --- | --- |
 | Timer TRGO | `tim.SetUp(freq)` then `tim.SetUpTrigger()` |
-| Timer CCx | `tim.SetCompareIRQ(ch, compare, nullptr)` |
+| Timer CCx | `tim.SetUp(freq, nullptr, period)` then `tim.SetCompareIRQ(ch, compare, nullptr)` |
 | EXTI11 / EXTI2 | `timer = nullptr`; the application configures the EXTI routing and rising edge |
 
-L0 supports software start and EXTI11. G4 supports software start and EXTI11 for ADC1/2 or EXTI2 for ADC3/4/5. Timer binding is available on F4/F7/G0.
+F4/F7/G0/L0/G4 support timer-triggered conversion. On L0, available routes depend on the part. On G4, some channels are specific to ADC1/2 or ADC3/4/5. EXTI uses EXTI11 on L0 and G4 ADC1/2, or EXTI2 on G4 ADC3/4/5.
 
 - The ADC does **not** choose the timer frequency, compare value, TRGO or EXTI routing.
-- The timer must match the selected `ADC_N::Trigger`; the constructor checks only that a timer pointer is present (or absent) as required, not the hardware route.
-- A timer that is not set up → `InitError` from the ADC `SetUp()`.
+- The constructor requires a TIM pointer for a timer source and rejects it for software/EXTI. L0/G4 also check route availability at construction.
+- The ADC `SetUp()` requires an initialized timer. On L0/G4 it also checks that the bound TIM instance matches the selected source. A mismatch returns `InitError`.
 
 **Start/stop order:** `Start()` arms DMA and the ADC **before** starting the timer. `Stop()` and errors stop that timer — do not restart it yourself during a capture.
 
-EXTSEL values are family-specific and listed in `enum Trigger`. TRGO2 is not supported by the current TIM API; G0 TIM1 is used through CC4.
+Choose a named `Trigger` from the family definitions. TIM inputs use ordinary TRGO or CCx, with no TRGO2 setup. G0 TIM1 is used through CC4. See [L0 reference manuals](https://www.st.com/en/microcontrollers-microprocessors/stm32l0-series/documentation.html) and [G4 RM0440, tables 166 and 168](https://www.st.com/resource/en/reference_manual/dm00355726.pdf).
 
 ---
 
@@ -394,6 +394,63 @@ if (sampling.SetUp(1000) == SysInitStatus::InitOK          // 1 kHz trigger
 - With HT enabled, `len` must also be even.
 
 Check every `SetUp()`/`AddChannel()`/`Start()` result.
+
+### STM32L072 with TIM2 TRGO
+
+ADC1 samples PA0 at each TIM2 Update. After System/RCC initialization, call `StartL0Sampling()` once. Poll `ReadL0Sample()` from main often enough to read each sample before the next trigger. To resume sampling after a successful `adc.Stop()`, call `adc.Start()` again.
+
+```cpp
+#include "adc.hpp"
+
+constinit TIM sampling(TIM::_2::instance);
+constinit ADC_N adc(ADC_N::_1::instance, ADC_N::Conversion::Single, {},
+                    &sampling, ADC_N::Trigger::TIM2_TRGO);
+
+bool StartL0Sampling()
+{
+    return sampling.SetUp(1000) == SysInitStatus::InitOK
+        && sampling.SetUpTrigger() == SysInitStatus::InitOK
+        && adc.SetUp(ADC_N::SMPL::CYC_39_5) == SysInitStatus::InitOK
+        && adc.AddChannel(ADC_N::_1::PA0_IN0) == SysStatus::OK
+        && adc.Start() == SysStatus::OK;
+}
+
+bool ReadL0Sample(uint16_t& sample)
+{
+    if (!adc.IsEOC()) return false;
+    sample = adc.GetData();
+    return true;
+}
+```
+
+### STM32G474 with TIM3 CC1 and circular DMA
+
+ADC3 samples PB1 at count 250 of each TIM3 period. CH1 is an internal compare with no pin or timer IRQ. Call `StartG4Sampling()` once after System/RCC initialization. For streaming consumption, use the half/completion callbacks described above. `RestartG4Sampling()` stops both ADC and TIM and re-arms them with the same buffer.
+
+```cpp
+#include "adc.hpp"
+
+constinit TIM sampling(TIM::_3::instance);
+constinit ADC_N adc(ADC_N::_3::instance, ADC_N::Conversion::Single,
+                    DMA1_Channel1_BASE, &sampling, ADC_N::Trigger::TIM3_CC1);
+static uint16_t samples[32];
+
+bool StartG4Sampling()
+{
+    return sampling.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
+        && sampling.SetCompareIRQ(TIM::Channel::CH1, 250, nullptr) == SysInitStatus::InitOK
+        && adc.SetUp() == SysInitStatus::InitOK
+        && adc.AddChannel(ADC_N::_3::PB1_IN1) == SysStatus::OK
+        && adc.Start(samples, 32) == SysStatus::OK;
+}
+
+SysStatus RestartG4Sampling()
+{
+    const auto stopped = adc.Stop();
+    if (stopped != SysStatus::OK) return stopped;
+    return adc.Start(samples, 32);
+}
+```
 
 ---
 
@@ -722,18 +779,18 @@ protected:
 | Триггер | Подготовка |
 | --- | --- |
 | TRGO таймера | `tim.SetUp(freq)`, затем `tim.SetUpTrigger()` |
-| CCx таймера | `tim.SetCompareIRQ(ch, compare, nullptr)` |
+| CCx таймера | `tim.SetUp(freq, nullptr, period)`, затем `tim.SetCompareIRQ(ch, compare, nullptr)` |
 | EXTI11 / EXTI2 | `timer = nullptr`; маршрутизацию EXTI и нарастающий фронт настраивает приложение |
 
-На L0 доступны программный запуск и EXTI11. На G4 доступны программный запуск и EXTI11 для ADC1/2 или EXTI2 для ADC3/4/5. Привязка к таймеру доступна на F4/F7/G0.
+Запуск от таймера доступен на F4/F7/G0/L0/G4. На L0 набор маршрутов зависит от модели. На G4 часть источников доступна только ADC1/2 либо ADC3/4/5. Для EXTI используется EXTI11 на L0 и G4 ADC1/2, EXTI2 на G4 ADC3/4/5.
 
 - АЦП **не** задаёт частоту таймера, значение сравнения, TRGO или маршрутизацию EXTI.
-- Таймер должен соответствовать выбранному `ADC_N::Trigger`; конструктор проверяет только наличие (или отсутствие) указателя на таймер, а не аппаратный маршрут. Источник-таймер без TIM, либо TIM вместе с `None`/`EXTI11` отклоняются при `constinit`.
-- Ненастроенный таймер → `InitError` в `SetUp()` АЦП.
+- Конструктор требует указатель для источника-таймера. Для программного запуска и EXTI передавайте `nullptr`. На L0/G4 конструктор также проверяет доступность маршрута.
+- `SetUp()` АЦП требует настроенного таймера, а на L0/G4 также сверяет экземпляр TIM с выбранным источником. При несовпадении возвращается `InitError`.
 
 **Порядок запуска и остановки:** `Start()` готовит DMA и АЦП **до** запуска таймера. `Stop()` и ошибки останавливают этот таймер — не перезапускайте его самостоятельно во время захвата.
 
-Значения EXTSEL зависят от семейства и перечислены в `enum Trigger`. TRGO2 текущий API TIM не поддерживает; TIM1 на G0 используется через CC4.
+Выбирайте именованный `Trigger` из определений семейства. Для таймеров доступны обычный TRGO и CCx. TIM1 на G0 используется через CC4. Поддержка TRGO2 выходит за границы текущего API. См. [руководства L0](https://www.st.com/en/microcontrollers-microprocessors/stm32l0-series/documentation.html) и [RM0440 для G4, таблицы 166 и 168](https://www.st.com/resource/en/reference_manual/dm00355726.pdf).
 
 ---
 
@@ -916,6 +973,63 @@ if (sampling.SetUp(1000) == SysInitStatus::InitOK          // триггер 1 �
 - При включённом HT `len` ещё и чётная, иначе `Error`.
 
 Проверяйте результат каждого `SetUp()`/`AddChannel()`/`Start()`.
+
+### STM32L072 с TIM2 TRGO
+
+ADC1 снимает отсчёт на PA0 по каждому Update таймера TIM2. Один раз вызовите `StartL0Sampling()` после System/RCC. Вызывайте `ReadL0Sample()` из main достаточно часто, чтобы прочитать отсчёт до следующего триггера. После успешного `adc.Stop()` захват можно возобновить через `adc.Start()`.
+
+```cpp
+#include "adc.hpp"
+
+constinit TIM sampling(TIM::_2::instance);
+constinit ADC_N adc(ADC_N::_1::instance, ADC_N::Conversion::Single, {},
+                    &sampling, ADC_N::Trigger::TIM2_TRGO);
+
+bool StartL0Sampling()
+{
+    return sampling.SetUp(1000) == SysInitStatus::InitOK
+        && sampling.SetUpTrigger() == SysInitStatus::InitOK
+        && adc.SetUp(ADC_N::SMPL::CYC_39_5) == SysInitStatus::InitOK
+        && adc.AddChannel(ADC_N::_1::PA0_IN0) == SysStatus::OK
+        && adc.Start() == SysStatus::OK;
+}
+
+bool ReadL0Sample(uint16_t& sample)
+{
+    if (!adc.IsEOC()) return false;
+    sample = adc.GetData();
+    return true;
+}
+```
+
+### STM32G474 с TIM3 CC1 и кольцевым DMA
+
+ADC3 снимает отсчёт на PB1 при достижении 250 тиков в каждом периоде TIM3. CH1 работает как внутреннее сравнение без пина и IRQ таймера. После System/RCC вызовите `StartG4Sampling()` один раз. Для обработки потока используйте уведомления о половине и завершении буфера, описанные выше. `RestartG4Sampling()` останавливает ADC и TIM и заново взводит захват с тем же буфером.
+
+```cpp
+#include "adc.hpp"
+
+constinit TIM sampling(TIM::_3::instance);
+constinit ADC_N adc(ADC_N::_3::instance, ADC_N::Conversion::Single,
+                    DMA1_Channel1_BASE, &sampling, ADC_N::Trigger::TIM3_CC1);
+static uint16_t samples[32];
+
+bool StartG4Sampling()
+{
+    return sampling.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
+        && sampling.SetCompareIRQ(TIM::Channel::CH1, 250, nullptr) == SysInitStatus::InitOK
+        && adc.SetUp() == SysInitStatus::InitOK
+        && adc.AddChannel(ADC_N::_3::PB1_IN1) == SysStatus::OK
+        && adc.Start(samples, 32) == SysStatus::OK;
+}
+
+SysStatus RestartG4Sampling()
+{
+    const auto stopped = adc.Stop();
+    if (stopped != SysStatus::OK) return stopped;
+    return adc.Start(samples, 32);
+}
+```
 
 ---
 

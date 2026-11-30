@@ -117,12 +117,16 @@ SysInitStatus ADC_N::SetUp(SMPL smp1, SMPL smp2)
 #endif
 {
 	if (ADCx) return SysInitStatus::InitError;
+	if (_timer) {
+		if (!_timer->GetPeriod()) return SysInitStatus::InitError;
+#if defined(STM32L0) || defined(STM32G4)
+		if (reinterpret_cast<uintptr_t>(_timer->GetTIMx()) != TriggerTimerBase(_trigger))
+			return SysInitStatus::InitError;
+#endif
+	}
 #if defined(STM32G4)
 	uint8_t& owners = GroupOwners(_instance.common);
 	if (owners & _instance.owner_bit) return SysInitStatus::InitError;
-#elif !defined(STM32L0)
-	if (_timer && !_timer->GetPeriod())
-		return SysInitStatus::InitError;
 #endif
 	ADCx = reinterpret_cast<ADC_TypeDef*>(_instance.periph);
 	ADC_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
@@ -510,9 +514,7 @@ SysStatus ADC_N::Start(uint16_t* buf, uint32_t len)
 	if (_trigger != Trigger::None) ADC_SET_BIT(ADCx->CR2, ADC_CR2_EXTEN_0);
 	else ADC_SET_BIT(ADCx->CR2, ADC_CR2_SWSTART);
 #endif
-#if !defined(STM32L0) && !defined(STM32G4)
 	if (_timer) _timer->Start(); // Timer last, after ADC is armed.
-#endif
 	return SysStatus::OK;
 }
 
@@ -581,9 +583,7 @@ SysStatus ADC_N::Stop()
 {
 	if (!ADCx) return SysStatus::NotInit;
 	_status = SysStatus::NotInit; // Suppress notifications while stopping in main.
-#if !defined(STM32L0) && !defined(STM32G4)
 	if (_timer) _timer->Stop();
-#endif
 #if defined(ADC_ISR_ADRDY)
 	adc_hw::RequestStop(ADCx);
 	const bool stopped = System::WaitBits(ADCx->CR, ADC_CR_ADSTART | ADC_CR_ADSTP, 0u, ADC_TIMEOUT_MS);
@@ -629,9 +629,7 @@ void ADC_N::IRQ_en(IRQ irq, FunctionalState en)
 void ADC_N::StopOnError(uint32_t errors)
 {
 	_errors = _errors | errors;
-#if !defined(STM32L0) && !defined(STM32G4)
 	if (_timer) _timer->Stop();
-#endif
 #if defined(ADC_ISR_ADRDY)
 	adc_hw::RequestStop(ADCx);
 #else
@@ -774,9 +772,7 @@ void ADC_N::DeInit()
 {
 	if (!ADCx) return;
 	_status = SysStatus::NotInit;
-#if !defined(STM32L0) && !defined(STM32G4)
 	if (_timer) _timer->Stop();
-#endif
 #if defined(ADC_ISR_ADRDY)
 	ADCx->IER = 0;
 	adc_hw::RequestStop(ADCx);

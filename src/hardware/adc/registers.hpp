@@ -20,7 +20,8 @@ inline void ConfigureRun(ADC_TypeDef* adc, bool dma, bool circular, bool continu
 	uint32_t cfg = ADC_CFGR_JQDIS; // This driver uses only the regular group.
 	if (dma) cfg |= ADC_CFGR_DMAEN | (circular ? ADC_CFGR_DMACFG : 0u);
 	if (continuous) cfg |= ADC_CFGR_CONT | (dma ? 0u : ADC_CFGR_OVRMOD);
-	if (triggered) cfg |= ADC_CFGR_EXTEN_0 | (uint32_t{source} << ADC_CFGR_EXTSEL_Pos);
+	if (triggered)
+		cfg |= ADC_CFGR_EXTEN_0 | ((uint32_t{source} << ADC_CFGR_EXTSEL_Pos) & ADC_CFGR_EXTSEL);
 	adc->CFGR = cfg;
 #else
 #if defined(STM32G0)
@@ -30,7 +31,8 @@ inline void ConfigureRun(ADC_TypeDef* adc, bool dma, bool circular, bool continu
 #endif
 	if (dma) cfg |= ADC_CFGR1_DMAEN | (circular ? ADC_CFGR1_DMACFG : 0u);
 	if (continuous) cfg |= ADC_CFGR1_CONT | (dma ? 0u : ADC_CFGR1_OVRMOD);
-	if (triggered) cfg |= ADC_CFGR1_EXTEN_0 | (uint32_t{source} << ADC_CFGR1_EXTSEL_Pos);
+	if (triggered)
+		cfg |= ADC_CFGR1_EXTEN_0 | ((uint32_t{source} << ADC_CFGR1_EXTSEL_Pos) & ADC_CFGR1_EXTSEL);
 	adc->CFGR1 = cfg;
 #endif
 }

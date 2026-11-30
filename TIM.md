@@ -236,7 +236,7 @@ if (sampling.SetUp(1000) == SysInitStatus::InitOK) {
 - A direct CCx event needs no TRGO: set up a compare and select that source in the ADC.
 - The ADC (not TIM) holds the EXTSEL tables. The ADC constructor takes `TIM*` and the source.
 - Configure TIM before the ADC `SetUp()`. ADC `Start()` arms capture first, then starts this timer; ADC stop/error stops it.
-- There is no separate `TIM_TriggerGenerator`. See [ADC.md](ADC.md).
+- See the ADC examples for [L0 with TIM2 TRGO](ADC.md#stm32l072-with-tim2-trgo) and [G4 with TIM3 CC1](ADC.md#stm32g474-with-tim3-cc1-and-circular-dma).
 
 ---
 
@@ -326,8 +326,40 @@ if (ws.SetUp(800000, nullptr, period) == SysInitStatus::InitOK
 
 - `period` is ticks, not the ARR register value: `period = 80` → ARR = 79.
 - Choose the CCR values and reset-trailer length for your real clock and LED datasheet.
-- The colour encoder is unchanged; `GetOutput()`/`AttachDMA()` are no longer needed.
+- `WS2812B_Strip<N>` supplies `uint16_t` elements for a 16-bit timer. Use `WS2812B_Strip<N, reset_slots, uint32_t>` for 32-bit DMA.
 - DMA TC releases the buffer; the physical end and the reset interval are produced by the waveform itself.
+
+### WS2812B on STM32L0 and STM32G4
+
+These examples use TIM2 CH1 on PA0. L072 uses a named DMA route and half-word transfers. G474 uses a physical DMA channel with DMAMUX and word transfers. After System/RCC initialization, with the timer clocks indicated, call `StartStrip()` once. Select the reset-trailer length for the actual strip.
+
+```cpp
+#include "tim.hpp"
+#include "ws2812b.hpp"
+
+using T = TIM::_2;
+
+#if defined(STM32L0)
+constexpr uint32_t period = 40; // TIM2 clock 32 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, T::DMA::CH1_DMA1_Channel5});
+WS2812B_Strip<8> strip(26, 13);
+#elif defined(STM32G4)
+constexpr uint32_t period = 200; // TIM2 clock 160 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, DMA1_Channel3_BASE});
+WS2812B_Strip<8, 40, uint32_t> strip(130, 65);
+#endif
+
+bool StartStrip()
+{
+    strip.SetAll(RGB::Red());
+    if (ws.SetUp(800000, nullptr, period) != SysInitStatus::InitOK
+        || ws.SetUpPWM(TIM::Channel::CH1) != SysInitStatus::InitOK
+        || ws.SendDMA(TIM::Channel::CH1, strip.Data(), strip.Len()) != SysStatus::OK)
+        return false;
+    ws.Start();
+    return true;
+}
+```
 
 ---
 
@@ -1058,7 +1090,7 @@ if (sampling.SetUp(1000) == SysInitStatus::InitOK) {
 - Прямому событию CCx TRGO не нужен: настройте сравнение и выберите этот источник в АЦП.
 - Таблицы EXTSEL принадлежат АЦП, а не TIM. Конструктор АЦП принимает `TIM*` и источник.
 - Настраивайте TIM до `SetUp()` АЦП. `Start()` АЦП сначала готовит захват, затем запускает этот таймер; остановка/ошибка АЦП его останавливает.
-- Отдельного `TIM_TriggerGenerator` нет. Примеры совместной работы — в [ADC.md](ADC.md).
+- См. примеры АЦП для [L0 с TIM2 TRGO](ADC.md#stm32l072-с-tim2-trgo) и [G4 с TIM3 CC1](ADC.md#stm32g474-с-tim3-cc1-и-кольцевым-dma).
 
 ---
 
@@ -1142,8 +1174,40 @@ if (ws.SetUp(800000, nullptr, period) == SysInitStatus::InitOK
 
 - `period` — тики, а не значение регистра ARR: `period = 80` → ARR = 79.
 - Значения CCR и длину reset-паузы подберите под реальную частоту и datasheet светодиодов.
-- Кодирование цветов не изменилось; `GetOutput()`/`AttachDMA()` больше не нужны.
+- `WS2812B_Strip<N>` выдаёт элементы `uint16_t` для 16-битного таймера. Для 32-битного DMA используйте `WS2812B_Strip<N, reset_slots, uint32_t>`.
 - DMA TC освобождает буфер; физическое окончание и reset-интервал формирует сама последовательность.
+
+### WS2812B на STM32L0 и STM32G4
+
+В обоих примерах TIM2 CH1 работает на PA0. У L072 именованный маршрут DMA и передача полусловами. У G474 физический канал DMA с DMAMUX и передача словами. Один раз вызовите `StartStrip()` после System/RCC при указанных частотах таймера. Длину reset-паузы задайте по своей ленте.
+
+```cpp
+#include "tim.hpp"
+#include "ws2812b.hpp"
+
+using T = TIM::_2;
+
+#if defined(STM32L0)
+constexpr uint32_t period = 40; // TIM2 clock 32 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, T::DMA::CH1_DMA1_Channel5});
+WS2812B_Strip<8> strip(26, 13);
+#elif defined(STM32G4)
+constexpr uint32_t period = 200; // TIM2 clock 160 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, DMA1_Channel3_BASE});
+WS2812B_Strip<8, 40, uint32_t> strip(130, 65);
+#endif
+
+bool StartStrip()
+{
+    strip.SetAll(RGB::Red());
+    if (ws.SetUp(800000, nullptr, period) != SysInitStatus::InitOK
+        || ws.SetUpPWM(TIM::Channel::CH1) != SysInitStatus::InitOK
+        || ws.SendDMA(TIM::Channel::CH1, strip.Data(), strip.Len()) != SysStatus::OK)
+        return false;
+    ws.Start();
+    return true;
+}
+```
 
 ---
 
