@@ -104,6 +104,8 @@ Status from the October 2026 review: driver modules were **compiled** (debug and
 | DMA | `src/dma.*` | builds | builds | builds |
 | RTC | `src/rtc.*` | builds | builds | builds |
 | EXTI | `src/exti.*` | builds | builds | builds |
+| BXCAN | `src/bxcan.*`, `src/bxcan_defs.hpp` | devices with bxCAN | devices with bxCAN | — |
+| FDCAN | `src/fdcan.*`, `src/fdcan_defs.hpp` | — | — | G0B1/G0C1 |
 | ADC | `src/adc.*` | builds | builds | builds |
 | DAC | `src/dac.*` | builds | builds | builds |
 | I2C | `src/i2c.*` | builds | builds | builds |
@@ -113,6 +115,8 @@ Status from the October 2026 review: driver modules were **compiled** (debug and
 | PID | `math/PID.*` | ok | not tested | not tested |
 | DSP | subset of CMSIS-DSP v1.16.2 | ok | not tested | not tested |
 | CRC | `crc/crc32.*` (no tables, no hardware peripheral — portable) | ok | ok | ok |
+
+`FDCAN` also supports STM32G4 devices with this controller. See [FDCAN.md](FDCAN.md).
 
 `FILTERS` was checked separately: host algorithm tests and standalone header
 examples compiled for Cortex-M4/M7/M0+. CMake module selection and include
@@ -149,6 +153,8 @@ and [TIM channel IRQs without pins](TIM.md#several-channel-interrupts-without-gp
 | [Modbus.md](Modbus.md) | RS-485 transport, CRC, frame formats, IDLE limits |
 | [RTC.md](RTC.md) | `RTC_cl`: calendar, WakeUp timer, alarms, timestamp, calibration |
 | [EXTI.md](EXTI.md) | external GPIO interrupts, inherited callback, shared-vector limits |
+| [BXCAN.md](BXCAN.md) | classic CAN, compile-time bit timing, receive filters, polling and IRQ |
+| [FDCAN.md](FDCAN.md) | Classic CAN and CAN FD with BRS on G0/G4, shared clock, filters and IRQ |
 | [DAC.md](DAC.md) | `DAC_Module`: direct 12-bit output, statuses, channel lifetime |
 | [Flash.md](Flash.md) | `flash_base`/`flash_data`: unlock, erase, program, one-sector record journal |
 | [Filters.md](Filters.md) | rolling sum, exponential smoothing and median of three samples |
@@ -1072,6 +1078,8 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | DMA | `src/dma.*` | собирается | собирается | собирается |
 | RTC | `src/rtc.*` | собирается | собирается | собирается |
 | EXTI | `src/exti.*` | собирается | собирается | собирается |
+| BXCAN | `src/bxcan.*`, `src/bxcan_defs.hpp` | МК с bxCAN | МК с bxCAN | — |
+| FDCAN | `src/fdcan.*`, `src/fdcan_defs.hpp` | — | — | G0B1/G0C1 |
 | ADC | `src/adc.*` | собирается | собирается | собирается |
 | DAC | `src/dac.*` | собирается | собирается | собирается |
 | I2C | `src/i2c.*` | собирается | собирается | собирается |
@@ -1081,6 +1089,8 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | PID | `math/PID.*` | ок | не проверялось | не проверялось |
 | DSP | подмножество CMSIS-DSP v1.16.2 | ок | не проверялось | не проверялось |
 | CRC | `crc/crc32.*` (без таблиц и аппаратной периферии — переносимо) | ок | ок | ок |
+
+`FDCAN` также поддерживает STM32G4 с этим контроллером. См. [FDCAN.md](FDCAN.md).
 
 `FILTERS` проверен отдельно: тесты алгоритмов на ПК и компиляция отдельных
 примеров заголовков для Cortex-M4/M7/M0+. Проверены выбор модуля CMake и передача
@@ -1117,6 +1127,8 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | [Modbus.md](Modbus.md) | транспорт RS-485, CRC, форматы кадра, ограничения IDLE |
 | [RTC.md](RTC.md) | `RTC_cl`: календарь, таймер пробуждения, будильники, timestamp, калибровка |
 | [EXTI.md](EXTI.md) | внешние прерывания GPIO, callback через наследование, ограничения общих векторов |
+| [BXCAN.md](BXCAN.md) | классический CAN, расчёт таймингов при сборке, фильтры, опрос и IRQ |
+| [FDCAN.md](FDCAN.md) | Classic CAN и CAN FD с BRS на G0/G4, общие такты, фильтры и IRQ |
 | [DAC.md](DAC.md) | `DAC_Module`: прямой 12-битный вывод, статусы, время жизни канала |
 | [Flash.md](Flash.md) | `flash_base`/`flash_data`: разблокировка, стирание, запись, журнал записей в одном секторе |
 | [Filters.md](Filters.md) | скользящая сумма, экспоненциальное сглаживание и медиана трёх отсчётов |

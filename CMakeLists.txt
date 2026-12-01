@@ -205,6 +205,8 @@ stm32_drivers_module(DMA    SOURCES src/dma.cpp)
 stm32_drivers_module(TIM    SOURCES src/tim.cpp DEPENDS DMA)
 stm32_drivers_module(RTC    SOURCES src/rtc.cpp)
 stm32_drivers_module(EXTI   SOURCES src/exti.cpp)
+stm32_drivers_module(BXCAN  SOURCES src/bxcan.cpp)
+stm32_drivers_module(FDCAN  SOURCES src/fdcan.cpp)
 stm32_drivers_module(ADC    SOURCES src/adc.cpp DEPENDS DMA TIM)
 stm32_drivers_module(DAC    SOURCES src/dac.cpp)
 # Timing calculation is C++20 compile-time code included by i2c.hpp.
