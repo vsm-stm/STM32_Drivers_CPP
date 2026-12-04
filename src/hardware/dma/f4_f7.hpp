@@ -30,7 +30,6 @@ inline constexpr uintptr_t DMA1_FIRST = DMA1_Stream0_BASE;
 inline constexpr uintptr_t DMA2_FIRST = DMA2_Stream0_BASE;
 inline constexpr int32_t DMA1_COUNT = 8;
 inline constexpr int32_t DMA2_COUNT = 8;
-inline constexpr bool MEM_TO_MEM = false;
 
 // Each LISR/HISR has flag groups at offsets 0, 6, 16 and 22.
 inline const dma_sets_typedef resources[] = {

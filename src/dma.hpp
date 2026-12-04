@@ -121,6 +121,9 @@
  *  - On F4/F7, stream + CHSEL are hardware-fixed; use the peripheral DMA definitions to pick
  *    the correct combination. Names include controller and stream, for example
  *    USART::_3::DMA::TX_DMA1_Stream3 and USART::_3::DMA::TX_DMA1_Stream4.
+ *  - Mem_To_Mem starts in software and works on DMA2 streams on F4/F7 and on
+ *    any available DMA channel on G0/G4/L0. Use no peripheral request or
+ *    circular mode. See DMA.md for standalone examples.
  *  - The peripheral driver checks the route; DMA validates register fields.
  *  - DMA does not perform cache maintenance. The consumer calls System's cache
  *    operations at buffer handover; direct DMA callers do this themselves.
@@ -206,7 +209,7 @@ public:
 	enum class DIR {
 		From_Per,   ///< Peripheral → memory
 		To_Per,     ///< Memory → peripheral
-		Mem_To_Mem  ///< Memory → memory, currently supported by this driver on G0.
+		Mem_To_Mem  ///< Software-triggered transfer, DMA2 only on F4/F7.
 	};
 
 	/** @brief Transfer element width. */
@@ -240,6 +243,8 @@ public:
 	 *  - G0/G4: nonzero peripheral request ID in the device's DMAREQ_ID field.
 	 *  - L0: CSELR field for the specific channel (0..15, including valid zero).
 	 * The peripheral consumer checks the actual route for the selected device.
+	 * For Mem_To_Mem leave channel at zero. per_address/pinc describe the
+	 * source and mem_address/minc describe the destination.
 	 * Count is in elements, 0..65535. Zero addresses/count are permitted here
 	 * for deferred preparation. Nonzero addresses must match data_size alignment.
 	 */
@@ -343,7 +348,8 @@ public:
 	 *         unknown, already in use, or the settings are invalid.
 	 * @note Constructor request takes precedence over settings.channel.
 	 *       Does not start DMA. Repeated setup requires prior Release().
-	 *       Mem_To_Mem is currently supported only on G0.
+	 *       Mem_To_Mem requires DMA2 and uses FIFO on F4/F7. On G0/G4/L0 it
+	 *       works on any available DMA channel. Circular mode is rejected.
 	 * @param settings Numeric request/channel, direction, widths, addresses/count.
 	 * count=0 and zero addresses allow deferred preparation without starting.
 	 * Existing hardware ownership, including this same configured object, rejects
@@ -466,7 +472,8 @@ public:
 
 	/** @brief Read HT, TC and supported errors together in one ISR access.
 	 * Decode this snapshot with FLAG_HT, FLAG_TC and FLAG_ERRORS.
-	 * FEIF is excluded: the driver uses direct mode, not FIFO.
+	 * FEIF is excluded. F4/F7 use FIFO only for software-triggered
+	 * Mem_To_Mem with single transfers. Bus access errors are reported by TEIF.
 	 * No acknowledgement or stop; zero before SetUp.
 	 * A stop requested after this snapshot may produce TC in the next IRQ.
 	 */
@@ -501,7 +508,7 @@ public:
 	inline void PINC(FunctionalState en) {
 		if (en) DMA_SET_BIT(_CR(), dma_hw::PINC); else DMA_CLEAR_BIT(_CR(), dma_hw::PINC);
 	}
-	/// Change circular mode while stopped; the consumer defines completion/buffer ownership.
+	/// Change circular mode while stopped. Do not enable it for Mem_To_Mem.
 	inline void CIRC(FunctionalState en) {
 		if (en) DMA_SET_BIT(_CR(), dma_hw::CIRC); else DMA_CLEAR_BIT(_CR(), dma_hw::CIRC);
 	}

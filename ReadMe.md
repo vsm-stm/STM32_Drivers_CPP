@@ -26,7 +26,7 @@ A C++20 library on top of CMSIS for the **STM32G0**, **STM32F4** and **STM32F7**
 System, GPIO and RCC also support **STM32L0/G4** with hardware selection at compilation. Main Flash is available on L0 and G4 with a matching bank map. DMA, USART, SPI, EXTI and ADC are also supported on both families. ADC supports software, EXTI and TIM triggers on L0/G4. See [ADC.md](ADC.md) and [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support).
 
 - **Core** (always built): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
+- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
 
 The library is not a standalone CMake project: it is cloned and wired in by the [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) platform (see "Integration and build").
 
@@ -155,6 +155,8 @@ and [TIM channel IRQs without pins](TIM.md#several-channel-interrupts-without-gp
 | [EXTI.md](EXTI.md) | external GPIO interrupts, inherited callback, shared-vector limits |
 | [BXCAN.md](BXCAN.md) | classic CAN, compile-time bit timing, receive filters, polling and IRQ |
 | [FDCAN.md](FDCAN.md) | Classic CAN and CAN FD with BRS on G0/G4, shared clock, filters and IRQ |
+| [USB.md](USB.md) | USB Device FS, EP0 enumeration, packet transfer and optional DMA2 on OTG FS |
+| [USB_CDC.md](USB_CDC.md) | USB CDC ACM virtual serial port |
 | [DAC.md](DAC.md) | `DAC_Module`: direct 12-bit output, statuses, channel lifetime |
 | [Flash.md](Flash.md) | `flash_base`/`flash_data`: unlock, erase, program, one-sector record journal |
 | [Filters.md](Filters.md) | rolling sum, exponential smoothing and median of three samples |
@@ -1008,7 +1010,7 @@ C++20-библиотека поверх CMSIS для семейств **STM32G0*
 System, GPIO и RCC также поддерживают **STM32L0/G4** с выбором аппаратной реализации при компиляции. На L0 и G4 доступны основная Flash с согласованной картой банков, DMA, USART, SPI, EXTI и ADC. Для ADC на L0/G4 доступны программный запуск, EXTI и триггеры TIM. См. [ADC.md](ADC.md) и [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств).
 
 - **Ядро** (собирается всегда): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
+- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
 
 Библиотека — не самостоятельный CMake-проект: её клонирует и подключает платформа [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) (см. «Подключение и сборка»).
 
@@ -1129,6 +1131,8 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | [EXTI.md](EXTI.md) | внешние прерывания GPIO, callback через наследование, ограничения общих векторов |
 | [BXCAN.md](BXCAN.md) | классический CAN, расчёт таймингов при сборке, фильтры, опрос и IRQ |
 | [FDCAN.md](FDCAN.md) | Classic CAN и CAN FD с BRS на G0/G4, общие такты, фильтры и IRQ |
+| [USB.md](USB.md) | USB Device FS, перечисление через EP0, обмен пакетами и опциональный DMA2 на OTG FS |
+| [USB_CDC.md](USB_CDC.md) | виртуальный последовательный порт USB CDC ACM |
 | [DAC.md](DAC.md) | `DAC_Module`: прямой 12-битный вывод, статусы, время жизни канала |
 | [Flash.md](Flash.md) | `flash_base`/`flash_data`: разблокировка, стирание, запись, журнал записей в одном секторе |
 | [Filters.md](Filters.md) | скользящая сумма, экспоненциальное сглаживание и медиана трёх отсчётов |

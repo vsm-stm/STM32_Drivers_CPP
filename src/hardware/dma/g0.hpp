@@ -20,7 +20,6 @@ inline constexpr IRQn_Type SHARED_CHANNEL_IRQ = DMA1_Ch4_7_DMAMUX1_OVR_IRQn;
 inline constexpr int32_t DMA2_COUNT = 0;
 inline constexpr IRQn_Type SHARED_CHANNEL_IRQ = DMA1_Ch4_5_DMAMUX1_OVR_IRQn;
 #endif
-inline constexpr bool MEM_TO_MEM = true;
 
 inline const dma_sets_typedef resources[] = {
 	{ &DMA1->ISR, &DMA1->IFCR,  0, DMA1_Channel1_IRQn },

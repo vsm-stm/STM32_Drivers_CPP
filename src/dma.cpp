@@ -3,7 +3,8 @@
  * @brief Exact stream/channel lookup, one-owner setup and full resource release.
  *
  * The dma_used array prevents duplicate hardware ownership. Setup and release
- * are serialized main-loop operations. The consumer manages cache and requests.
+ * are serialized main-loop operations. The consumer manages cache and any
+ * peripheral requests. Memory-to-memory transfers are started by software.
  */
 #include "dma.hpp"
 
@@ -23,9 +24,13 @@ SysInitStatus DMA_Sx::SetUp(const StreamSettings& settings)
 
 	const bool memory_to_memory = settings.direction == DIR::Mem_To_Mem;
 	const uint32_t request = _preset_ch < 0 ? settings.channel : static_cast<uint32_t>(_preset_ch);
-	if ((memory_to_memory && (!dma_hw::MEM_TO_MEM || settings.circ))
+	if ((memory_to_memory && settings.circ)
 	 || (!dma_hw::ValidRequest(request) && !(memory_to_memory && request == 0U)))
 		return SysInitStatus::InitError;
+#if defined(STM32F4) || defined(STM32F7)
+	if (memory_to_memory && index < dma_hw::DMA1_COUNT)
+		return SysInitStatus::InitError;
+#endif
 
 	const uint32_t size = static_cast<uint32_t>(settings.data_size);
 	const uint32_t alignment_mask = (1U << size) - 1U;
@@ -41,9 +46,9 @@ SysInitStatus DMA_Sx::SetUp(const StreamSettings& settings)
 	ClearFlags();
 
 #if defined(STM32F4) || defined(STM32F7)
-	// The previous owner, including a bootloader, may have enabled FIFO.
-	Stream()->FCR = DMA_SxFCR_FTH_0;
-	const uint32_t mode = (request << DMA_SxCR_CHSEL_Pos)
+	// Memory-to-memory requires FIFO. Use single transfers with no bursts.
+	Stream()->FCR = DMA_SxFCR_FTH_0 | (memory_to_memory ? DMA_SxFCR_DMDIS : 0U);
+	const uint32_t mode = ((memory_to_memory ? 0U : request) << DMA_SxCR_CHSEL_Pos)
 		| (static_cast<uint32_t>(settings.direction) << DMA_SxCR_DIR_Pos);
 #else
 	dma_hw::SetRequest(index, memory_to_memory ? 0U : request);

@@ -12,7 +12,6 @@ inline constexpr int32_t DMA2_COUNT = 8;
 inline constexpr int32_t DMA1_COUNT = 6;
 inline constexpr int32_t DMA2_COUNT = 6;
 #endif
-inline constexpr bool MEM_TO_MEM = false;
 
 // DMA2 starts at DMAMUX slot 6 or 8, depending on the device.
 inline const dma_sets_typedef resources[] = {

@@ -182,7 +182,7 @@ struct USART::_1 {
 
 1. **Resolve.** Find the exact hardware resource.
 2. **Validate.** Take the constructor's request, or `settings.channel` when the constructor gave none. Check the effective CHSEL/request ID, direction, data size, address alignment and count (0…65535).
-   - `Mem_To_Mem` is supported **only on G0** and cannot be circular. For peripheral transfers with DMAMUX a zero request returns `InitError`.
+   - `Mem_To_Mem` works on DMA2 streams on F4/F7 and on any available DMA channel on G0/G4/L0. It uses no peripheral request and cannot be circular. For peripheral transfers with DMAMUX a zero request returns `InitError`.
    - Whether the request is valid for this peripheral on this device is checked by the peripheral driver.
 3. **Claim and clock.** Reserve the resource if it is free and enable its DMA controller clock. G0 also clocks DMAMUX1 through that enable. G4 sets the DMAMUX1 enable bit explicitly.
 4. **Stop.** `Stream_EN(DISABLE)`: clear EN and wait for EN = 0 (no timeout). Clear this resource's flags.
@@ -267,7 +267,7 @@ Both `RequestStop()` and `IsEnabled()` require a successful `SetUp()` and do not
 - G0: any channel; its hardware existence is checked by `SetUp()`.
 - Without a constructor preset, the consumer passes the matched `req.ch` to `SetUp()`.
 
-**`GetErrorFlags() const`** — normalized error bits (0 before setup): F4/F7 TEIF and DMEIF (direct mode), G0 TEIF. FIFO error (FEIF) is excluded; `ClearFlags()` still clears everything. Read it **before** `ClearFlags()`. UART converts it into its `DmaTx`/`DmaRx` error bits; it enables TC/TE and, on F4/F7, DME (FIFO mode is not used).
+**`GetErrorFlags() const`** returns the normalized error bits. It returns zero before setup. TEIF reports transfer errors on all supported families. F4/F7 also report DMEIF in direct mode. The snapshot excludes FEIF and `ClearFlags()` clears it. Read the error bits before clearing the flags.
 
 **`GetIRQFlags()`** — reads HT, TC and supported errors in **one** ISR access; decode with the public `DMA_Sx::FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS`. FEIF excluded. It neither clears flags nor stops DMA, and returns 0 before `SetUp()`. USART/SPI/ADC/TIM/I2C use it in their DMA handlers. A TC caused by a stop requested after the snapshot is handled in the next DMA interrupt.
 
@@ -342,12 +342,18 @@ constexpr DMA_Sx::DMAReq adc_rx{DMA1_Channel1_BASE, 0U, ADC1_BASE, DMA_Sx::DIR::
 constinit DMA_Sx dma_rx(adc_rx);
 ```
 
-### G0 — Standalone Memory-to-Memory Transfer, No Peripheral
+### Standalone Memory-to-Memory Transfer
 
-The driver supports `Mem_To_Mem` on G0.
+F4/F7 require DMA2 and `SetUp()` enables its hardware FIFO in this mode. G0/G4/L0 use the selected DMA channel directly. `Stream_EN(ENABLE)` starts the copy. Both addresses must be accessible by the selected DMA. On F7, the caller handles D-cache for cacheable buffers.
+
+`per_address` is the source and `mem_address` is the destination. Both increments are enabled in this RAM copy. To read or write a DMA-accessible fixed address, disable the increment on that side. The count is in elements of `data_size`.
 
 ```cpp
-static constinit DMA_Sx copier(DMA1_Channel3_BASE, /*request, ignored for mem2mem*/ 0u);
+#if defined(STM32F4) || defined(STM32F7)
+static constinit DMA_Sx copier(DMA2_Stream6_BASE);
+#else
+static constinit DMA_Sx copier(DMA1_Channel3_BASE);
+#endif
 
 DMA_Sx::StreamSettings cfg;
 cfg.direction = DMA_Sx::DIR::Mem_To_Mem;
@@ -360,7 +366,8 @@ if (copier.SetUp(cfg) == SysInitStatus::InitOK
     && copier.SetMemAddr(reinterpret_cast<uint32_t>(dst)) == SysStatus::OK
     && copier.SetCount(len) == SysStatus::OK) {
     copier.Stream_EN(ENABLE);
-    while (!copier.GetTC_Flag()) {}
+    // In the main loop, check GetIRQFlags() for FLAG_ERRORS or FLAG_TC.
+    // Before reading the destination or rearming, call Stream_EN(DISABLE).
 }
 ```
 
@@ -378,7 +385,7 @@ if (a.SetUp() == SysInitStatus::InitOK)   // configures DMA and registers its ha
 
 ### Standalone G0 memory copy with a registered IRQ handler
 
-This example uses G0. SetUp configures DMA but does not register an application handler. This example owns a physical channel, registers exactly one adapter, reads flags once and gives errors priority over TC. No peripheral driver may own the same channel. The IRQ requests stop without waiting; FinishFromMain confirms stop before releasing DMA. Shared-vector handlers are preserved. Add HT/CIRC only when the application also implements half-buffer ownership and restart deadlines.
+This example uses G0. SetUp configures DMA but does not register an application handler. This example owns a physical channel, registers exactly one adapter, reads flags once and gives errors priority over TC. No peripheral driver may own the same channel. The IRQ requests stop without waiting. FinishFromMain confirms stop before releasing DMA. Shared-vector handlers are preserved. Keep circular mode disabled for this transfer.
 
 ```cpp
 #include "dma.hpp"
@@ -661,7 +668,7 @@ struct USART::_1 {
 
 1. **Найти.** Определить точный аппаратный ресурс.
 2. **Проверить.** Взять запрос из конструктора, либо `settings.channel`, если в конструкторе его нет. Проверить итоговый CHSEL/номер запроса, направление, размер данных, выравнивание адресов и счётчик (0…65535).
-   - `Mem_To_Mem` поддерживается **только на G0** и без кольцевого режима. Для передачи с периферией через DMAMUX нулевой запрос возвращает `InitError`.
+   - `Mem_To_Mem` работает через потоки DMA2 на F4/F7 и через любой доступный канал DMA на G0/G4/L0. Запрос периферии не требуется, кольцевой режим запрещён. Для передачи с периферией через DMAMUX нулевой запрос возвращает `InitError`.
    - Допустимость запроса для данной периферии на данном МК проверяет драйвер периферии.
 3. **Захват и тактирование.** Занять свободный ресурс и включить тактирование контроллера DMA. На G0 это включает и DMAMUX1. На G4 отдельно устанавливается бит тактирования DMAMUX1.
 4. **Остановка.** `Stream_EN(DISABLE)`: снять EN и ждать EN = 0 (без таймаута). Сбросить флаги этого ресурса.
@@ -746,7 +753,7 @@ inline void ClearTC_Flag() { *_info->ifcr = FLAG_TC << _info->if_offset; }
 - G0: подходит любой канал; его существование проверяет `SetUp()`.
 - Если preset не задан, потребитель передаёт подходящий `req.ch` в `SetUp()`.
 
-**`GetErrorFlags() const`** — нормализованные биты ошибок (0 до настройки): F4/F7 — TEIF и DMEIF (direct mode), G0 — TEIF. Ошибка FIFO (FEIF) исключена; `ClearFlags()` по-прежнему сбрасывает всё. Читайте **до** `ClearFlags()`. UART превращает это в свои биты ошибок `DmaTx`/`DmaRx`; он включает TC/TE и на F4/F7 — DME (режим FIFO не используется).
+**`GetErrorFlags() const`** возвращает нормализованные биты ошибок. До настройки возвращает ноль. TEIF сообщает об ошибках переноса на всех поддерживаемых семействах. На F4/F7 в прямом режиме также доступен DMEIF. В снимок не входит FEIF, его сбрасывает `ClearFlags()`. Читайте биты ошибок до их сброса.
 
 **`GetIRQFlags()`** — за **одно** чтение ISR возвращает HT, TC и поддерживаемые ошибки; разбор — публичными `DMA_Sx::FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (позиции приведены к первой группе). FEIF исключён. Флаги не сбрасываются, DMA не останавливается; до `SetUp()` возвращается 0. USART/SPI/ADC/TIM/I2C используют этот единый снимок; ADC берёт из него и HT без повторного чтения ISR. TC от остановки, запрошенной после снимка, обрабатывается следующим прерыванием DMA.
 
@@ -822,12 +829,18 @@ constexpr DMA_Sx::DMAReq adc_rx{DMA1_Channel1_BASE, 0U, ADC1_BASE, DMA_Sx::DIR::
 constinit DMA_Sx dma_rx(adc_rx);
 ```
 
-### G0 — автономный перенос память→память, без периферии
+### Автономный перенос память→память
 
-Драйвер поддерживает `Mem_To_Mem` на G0.
+На F4/F7 нужен DMA2, и `SetUp()` в этом режиме включает его аппаратный FIFO. На G0/G4/L0 используется выбранный канал DMA. Перенос запускается вызовом `Stream_EN(ENABLE)`. Оба адреса должны быть доступны выбранному DMA. На F7 за обслуживание D-cache кешируемых буферов отвечает вызывающий код.
+
+`per_address` задаёт источник, `mem_address` — назначение. В примере копирования ОЗУ оба адреса увеличиваются. Для чтения или записи по фиксированному адресу, доступному DMA, отключите инкремент с соответствующей стороны. Счётчик задаётся в элементах размера `data_size`.
 
 ```cpp
-static constinit DMA_Sx copier(DMA1_Channel3_BASE, /*запрос, игнорируется для mem2mem*/ 0u);
+#if defined(STM32F4) || defined(STM32F7)
+static constinit DMA_Sx copier(DMA2_Stream6_BASE);
+#else
+static constinit DMA_Sx copier(DMA1_Channel3_BASE);
+#endif
 
 DMA_Sx::StreamSettings cfg;
 cfg.direction = DMA_Sx::DIR::Mem_To_Mem;
@@ -840,7 +853,8 @@ if (copier.SetUp(cfg) == SysInitStatus::InitOK
     && copier.SetMemAddr(reinterpret_cast<uint32_t>(dst)) == SysStatus::OK
     && copier.SetCount(len) == SysStatus::OK) {
     copier.Stream_EN(ENABLE);
-    while (!copier.GetTC_Flag()) {}
+    // В основном цикле проверяйте FLAG_ERRORS и FLAG_TC через GetIRQFlags().
+    // Перед чтением результата или повторной настройкой вызовите Stream_EN(DISABLE).
 }
 ```
 
@@ -858,7 +872,7 @@ if (a.SetUp() == SysInitStatus::InitOK)   // настраивает DMA и ре�
 
 ### Самостоятельное копирование на G0 с обработчиком IRQ
 
-Этот пример использует G0. SetUp настраивает DMA, но не регистрирует обработчик приложения. Здесь занят физический канал, зарегистрирован один адаптер, флаги читаются один раз, ошибка имеет приоритет над TC. Этот канал нельзя одновременно отдавать драйверу периферии. IRQ запрашивает остановку без ожидания; FinishFromMain подтверждает остановку перед Release. Остальные обработчики общего вектора сохраняются. HT/CIRC добавляются только вместе с обработкой половин буфера и сроков их перезаписи.
+Этот пример использует G0. SetUp настраивает DMA, но не регистрирует обработчик приложения. Здесь занят физический канал, зарегистрирован один адаптер, флаги читаются один раз, ошибка имеет приоритет над TC. Этот канал нельзя одновременно отдавать драйверу периферии. IRQ запрашивает остановку без ожидания. FinishFromMain подтверждает остановку перед Release. Остальные обработчики общего вектора сохраняются. Кольцевой режим для такого переноса должен быть выключен.
 
 ```cpp
 #include "dma.hpp"
