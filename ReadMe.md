@@ -23,8 +23,10 @@ Every module document follows the same layout as [GPIO.md](GPIO.md): English/Р�
 
 A C++20 library on top of CMSIS for the **STM32G0**, **STM32F4** and **STM32F7** families.
 
+System, GPIO and RCC also support **STM32L0/G4** with hardware selection at compilation. Main Flash is available on L0 and G4 with a matching bank map. DMA, USART, SPI, EXTI and ADC are also supported on both families. ADC supports software, EXTI and TIM triggers on L0/G4. See [ADC.md](ADC.md) and [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support).
+
 - **Core** (always built): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
+- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
 
 The library is not a standalone CMake project: it is cloned and wired in by the [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) platform (see "Integration and build").
 
@@ -68,7 +70,7 @@ and numeric limits: [Filters.md](Filters.md).
 - **Interrupts.** Peripheral and DMA handlers are registered separately; no handler waits for hardware. SPI still finishes asynchronous transfers through `Process()` in the main loop.
 - **`*_USE_ATOMIC`.** `UART_USE_ATOMIC`, `SPI_USE_ATOMIC`, `ADC_USE_ATOMIC`, `TIM_USE_ATOMIC`, `I2C_USE_ATOMIC`, `DAC_USE_ATOMIC`, `DMA_USE_ATOMIC` and `EXTI_USE_ATOMIC` are set in their headers. All default to **0** (plain read-modify-write); 1 selects ST `ATOMIC_*` macros. Rebuild drivers and application after a change. Atomic single updates do not serialize a whole transfer or buffer handover. There is no CMake option.
 - **DMA flags.** `GetIRQFlags()` returns HT/TC/errors in one ISR read; decode with `FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (FEIF is excluded in direct mode).
-- **I2C.** Constructor-bound DMA, inherited callbacks, one-time setup and `DeInit()`; bus recovery is application code. Timing is computed at compile time: `SetUp<clocks, I2C::SPEED::FAST>()` takes the same `ClockSystem::Config` as RCC; before touching hardware it checks `System::APB1BusClock`. See [I2C.md](I2C.md).
+- **I2C (F4/F7/G0/G4/L0).** L0 reads are limited to 255 bytes. Fast-mode Plus is available on supported I2C v2 hardware. Constructor-bound DMA, inherited callbacks, one-time setup and `DeInit()`; bus recovery is application code. Timing is computed at compile time: `SetUp<clocks, I2C::SPEED::FAST>()` takes the same `ClockSystem::Config` as RCC; before touching hardware it checks `System::APB1BusClock`. See [I2C.md](I2C.md).
 
 ## Integration and build
 
@@ -102,6 +104,8 @@ Status from the October 2026 review: driver modules were **compiled** (debug and
 | DMA | `src/dma.*` | builds | builds | builds |
 | RTC | `src/rtc.*` | builds | builds | builds |
 | EXTI | `src/exti.*` | builds | builds | builds |
+| BXCAN | `src/bxcan.*`, `src/bxcan_defs.hpp` | devices with bxCAN | devices with bxCAN | — |
+| FDCAN | `src/fdcan.*`, `src/fdcan_defs.hpp` | — | — | G0B1/G0C1 |
 | ADC | `src/adc.*` | builds | builds | builds |
 | DAC | `src/dac.*` | builds | builds | builds |
 | I2C | `src/i2c.*` | builds | builds | builds |
@@ -112,13 +116,15 @@ Status from the October 2026 review: driver modules were **compiled** (debug and
 | DSP | subset of CMSIS-DSP v1.16.2 | ok | not tested | not tested |
 | CRC | `crc/crc32.*` (no tables, no hardware peripheral — portable) | ok | ok | ok |
 
+`FDCAN` also supports STM32G4 devices with this controller. See [FDCAN.md](FDCAN.md).
+
 `FILTERS` was checked separately: host algorithm tests and standalone header
 examples compiled for Cortex-M4/M7/M0+. CMake module selection and include
 directory propagation were also checked; this is not a full firmware build.
 
 Behaviour and limitations of each module are in its own document (e.g. [RTC.md](RTC.md), [ADC.md](ADC.md), [DAC.md](DAC.md), [DMA.md](DMA.md)).
 
-Families other than F4/F7/G0 (including G4) are not supported: set `"drivers": null` and write against registers directly, or port the library (see "Adding a new MCU").
+The full library supports F4/F7/G0. The core modules, DMA, USART, SPI, EXTI and ADC also build on L0 and G4 with a supported Flash map. Some optional drivers are still limited to F4/F7/G0. See [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support) and "Adding a new MCU".
 
 ---
 
@@ -139,14 +145,18 @@ and [TIM channel IRQs without pins](TIM.md#several-channel-interrupts-without-gp
 | [RCC.md](RCC.md) | clock tree: HSI/HSE/PLL, bus dividers, Flash latency, compile-time validation |
 | [GPIO.md](GPIO.md) | `PIN`/`PinArray`: mode encoding, registers, bit-banding |
 | [IRQ_Registry.md](IRQ_Registry.md) | the single interrupt dispatcher, registration with and without inheritance, capacity |
-| [DMA.md](DMA.md) | `DMA_Sx`: streams (F4/F7) and channels + DMAMUX (G0), request tables |
+| [DMA.md](DMA.md) | `DMA_Sx`: streams (F4/F7), DMAMUX (G0/G4) and CSELR (L0) |
 | [UART.md](UART.md) | `USART`: blocking/IRQ/DMA, packet reception on line IDLE |
 | [SPI.md](SPI.md) | `SPI`: master/slave, software/hardware NSS, DMA, `Process()` |
 | [I2C.md](I2C.md) | master, blocking/IRQ/DMA, callbacks, STOP handling, application recovery |
-| [TIM.md](TIM.md) | common TIM: PWM/capture, encoder, pulse measurement, ITR, pulse series |
+| [TIM.md](TIM.md) | common TIM: PWM/capture, encoder, pulse measurement, ITR, pulse series, STEP/DIR |
 | [Modbus.md](Modbus.md) | RS-485 transport, CRC, frame formats, IDLE limits |
 | [RTC.md](RTC.md) | `RTC_cl`: calendar, WakeUp timer, alarms, timestamp, calibration |
 | [EXTI.md](EXTI.md) | external GPIO interrupts, inherited callback, shared-vector limits |
+| [BXCAN.md](BXCAN.md) | classic CAN, compile-time bit timing, receive filters, polling and IRQ |
+| [FDCAN.md](FDCAN.md) | Classic CAN and CAN FD with BRS on G0/G4, shared clock, filters and IRQ |
+| [USB.md](USB.md) | USB Device FS, EP0 enumeration, packet transfer and optional DMA2 on OTG FS |
+| [USB_CDC.md](USB_CDC.md) | USB CDC ACM virtual serial port |
 | [DAC.md](DAC.md) | `DAC_Module`: direct 12-bit output, statuses, channel lifetime |
 | [Flash.md](Flash.md) | `flash_base`/`flash_data`: unlock, erase, program, one-sector record journal |
 | [Filters.md](Filters.md) | rolling sum, exponential smoothing and median of three samples |
@@ -217,14 +227,14 @@ The base module: FPU, Flash accelerator/caches, SysTick, delays, cache helpers, 
 ### Initialization
 
 ```cpp
-System::Init();  // core features + SysTick (1 kHz) from HSI 16 MHz
+System::Init();  // reset clock + nominal 1 kHz tick; L0 uses MSI, others HSI16
 ```
 
 Call it **first** in `main()`, before `ClockSystem::Init<config>()`, and check the returned `SysInitStatus`.
 
 - **Normal start:** assumes the hardware-reset state of clocks, power and Flash latency. Call once, before changing clocks.
-- **After a bootloader** (`STM32_USE_BOOTLOADER`, defined automatically when `bootloader` is set in `project.json`): F4/F7/G0 switch back to HSI 16 MHz with bus dividers /1; G0 also restores VOS Range 1 before Flash 0 WS. The HSI wait has no timeout; later waits (VOS/Flash, 100 ms) need interrupts enabled. PLL/HSE settings and RCC interrupts are kept.
-- **L0** keeps the legacy assumption of HSI 16 MHz and restores nothing.
+- **After a bootloader** (`STM32_USE_BOOTLOADER`, defined automatically when `bootloader` is set in `project.json`): F4/F7/G0/G4 return to HSI16; L0 returns to reset MSI range 5 (2,097,152 Hz). Bus dividers become /1. G0/G4 restore VOS Range 1, L0 Range 2, before Flash 0 WS. Source readiness/switching has no timeout; later waits (VOS/Flash, 100 ms) need interrupts enabled. PLL/HSE settings and RCC interrupts are kept.
+- **L0** cold start keeps reset MSI and starts SysTick with 2097 cycles per tick; HSI16 is not started.
 - The base defines `STM32_STARTUP_ENABLES_FPU`, so `Init()` skips FPU setup already done by startup. With another startup, drop the definition unless it enables the FPU itself.
 - On F7 the core caches are enabled; MPU and external-memory access: [System.md](System.md#6-mpu-on-stm32f7).
 
@@ -239,7 +249,7 @@ uint32_t start = System::GetTick();
 if ((System::GetTick() - start) > 1000) { /* one second has passed */ }
 ```
 
-### Microsecond delays (F4/F7)
+### Microsecond delays (F4/F7/G4)
 
 ```cpp
 System::Enable_CYCCNT();   // once at start-up
@@ -248,7 +258,7 @@ System::Delay_us(10);      // 10 µs via DWT
 
 - `Delay_ms()` needs a running SysTick that can interrupt the caller — it cannot wait with ticks masked or inside an IRQ of equal/higher priority. `GetTick()` itself can be read anywhere. The wait is capped at `0x7FFFFFFF` ticks (~24.9 days at 1 kHz).
 - `Delay_us()` uses 64-bit arithmetic and is capped at `0x7FFFFFFF` core cycles. **G0/L0 have no DWT** — `Delay_us()` does not exist there.
-- `SWOTrace()` (F4/F7) is non-blocking and returns the number of bytes ITM accepted.
+- `SWOTrace()` (F4/F7/G4) is non-blocking and returns the number of bytes ITM accepted.
 - `DebugTrap()` in Debug saves the message, prints it over blocking SWO (if enabled in the debugger), executes BKPT and halts; in Release it only halts. `SetDebugOutput()` was removed.
 
 ### Non-cacheable DMA areas
@@ -273,9 +283,11 @@ System::TIMxAPB2Clock    // timers on APB2
 
 ## 3. RCC / ClockSystem
 
-**Files:** `rcc.hpp`, `rcc.cpp`, `rcc_defs.hpp` · **Details:** [RCC.md](RCC.md)
+**Files:** `rcc.hpp`, `rcc.cpp`, `src/hardware/rcc/` · **Details:** [RCC.md](RCC.md)
 
 One clock setup per hardware reset. The configuration is a `constexpr` value; `Init<config>()` validates and precomputes everything at **compile time**. Order: `System::Init()` → `ClockSystem::Init<config>()` → peripherals.
+
+RCC supports F4/F7/G0/L0/G4. On L0, `Voltage` defaults to Range 2; request Range 1 explicitly for 32 MHz. All seven MSI ranges and `PLL_MUL/PLL_DIV` are supported. G4 chooses normal/boost automatically and switches through AHB /2 where required. See [L0 examples](RCC.md#l0-voltage-ranges-manual-pll-and-msi) and [G4](RCC.md#g4-automatic-normalboost-and-pll-r). This does not complete the other L0/G4 driver ports.
 
 ### HSI without PLL
 
@@ -458,9 +470,9 @@ Each extra slot costs `IRQ_TABLE_SIZE × 4` bytes of RAM. The separate `IRQ_MAX_
 
 ## 6. DMA
 
-**Files:** `dma.hpp`, `dma.cpp`, `dma_requests.hpp` · **Details:** [DMA.md](DMA.md)
+**Files:** `dma.hpp`, `dma.cpp` · **Details:** [DMA.md](DMA.md)
 
-One API for F4/F7 streams (`DMA_Stream_TypeDef`) and G0 channels (`DMA_Channel_TypeDef` + DMAMUX). Peripheral drivers embed their own `DMA_Sx` — the examples below are for standalone use.
+One API for F4/F7 streams, G0/G4 channels with DMAMUX and L0 channels with CSELR. See [DMA.md](DMA.md#11-usage-examples) for direct DMA on G4/L0. Peripheral drivers embed their own `DMA_Sx` — the examples below are for standalone use.
 
 - `SetUp()` accepts zero count/addresses (prepare without starting). It rejects an owned channel, invalid fields, misaligned addresses and counts above 65535.
 - `SetCount()` takes 1…65535 **elements**. Address/count setters return `NotInit` before setup, `Busy` while EN is set, `Error` for invalid arguments — check them.
@@ -570,18 +582,18 @@ Several channels on one vector is fine — `IRQ_Registry` calls every registered
 
 ## 7. USART
 
-**Files:** `uart.hpp`, `uart.cpp`, `uart_defs.hpp` · **Details:** [UART.md](UART.md)
+**Files:** `uart.hpp`, `uart.cpp`, `src/hardware/uart/` · **Details:** [UART.md](UART.md)
 
 **Key facts:**
 
-- Oversampling ×16; BRR is rounded and validated; `SetBaud()` returns `SysStatus`. Before `SetBaud()`, wait for physical TX completion (TC / `OnTC()`).
-- **Constructor:** `USART(instance, baud, tx, rx, dma_tx = {}, dma_rx = {} [, clock_source])`. F7/G0 accept `USART::ClockSource` (PCLK default, SYSCLK, HSI, LSE where supported); the caller starts HSI/LSE, `SetUp()` only checks readiness. F4 always uses PCLK.
+- Ordinary USART uses ×16 oversampling. LPUART uses its own BRR calculation and supports 9600 baud from LSE. BRR is rounded and validated. `SetBaud()` returns `SysStatus`. Before `SetBaud()`, wait for physical TX completion (TC / `OnTC()`).
+- **Constructor:** `USART(instance, baud, tx, rx, dma_tx = {}, dma_rx = {} [, clock_source])`. F7/G0/L0/G4 accept `USART::ClockSource` (PCLK default, SYSCLK, HSI, LSE where supported); the caller starts HSI/LSE, `SetUp()` only checks readiness. F4 always uses PCLK.
 - **Lengths:** 0 → `Error`; IRQ/DMA transfers 1…65535 bytes.
 - **DMA** objects live inside the USART; with `constinit` their routes are checked at compile time; `SetUp()` acquires and configures them. USART and both DMA directions have separate handlers.
-- **Packet end on IDLE:** F4/F7 — IDLE requests a DMA stop, the DMA RX interrupt publishes count/cache/ready (no waiting, no `Process()`). G0 — IDLE disables DMAR/DMA without waiting and completes in the USART interrupt; the last DMA request must already be serviced. Failed packets are discarded.
+- **Packet end on IDLE:** F4/F7 — IDLE requests a DMA stop, the DMA RX interrupt publishes count/cache/ready (no waiting, no `Process()`). G0/G4/L0 — IDLE disables DMAR/DMA without waiting and completes in the USART interrupt; the last DMA request must already be serviced. Failed packets are discarded.
 - **Reading a packet:** `GetDataReceivedCount()` no longer clears anything — call `ClearDataReceivedFlag()` after consuming the packet.
 - **Errors** stop the affected operation and call `OnError(mask)`.
-- **Bounded IRQ work:** at most the FIFO depth per direction per entry (8 words on G0 with FIFO, otherwise 1 byte).
+- **Bounded IRQ work:** at most the FIFO depth per direction per entry (8 words on G0/G4 with FIFO, otherwise 1 byte).
 - F7 cache maintenance uses System with the default `Cacheable` policy. Constructor `NonCacheable` skips it for both TX/RX; the user guarantees non-cacheable buffers.
 
 ### Basic usage
@@ -656,9 +668,9 @@ uart.SetBaud(9600);   // after TC; check SysStatus
 
 ## 8. SPI
 
-**Files:** `spi.hpp`, `spi.cpp`, `spi_defs.hpp` · **Details:** [SPI.md](SPI.md)
+**Files:** `spi.hpp`, `spi.cpp`, `src/hardware/spi/` · **Details:** [SPI.md](SPI.md)
 
-- SPI1–SPI6 on F4/F7 and SPI1–SPI3 on G0, where present in CMSIS.
+- SPI1–SPI6 on F4/F7, SPI1–SPI3 on G0, SPI1–SPI4 on G4 and SPI1–SPI2 on L0, where present in CMSIS.
 - `Direction::TX`/`RX`/`TXRX` and optional DMA are fixed in the constructor; clock/mode/frame settings go to `SetUp()`.
 - Polling, IRQ and DMA have separate start paths. Starts check required buffers and status `OK`; DMA also checks the required DMA selection. Count (1..65535), buffer width/alignment and operation/pin compatibility are caller preconditions. Common preparation only assigns software state; DMA IRQ sources are configured once in `SetUpDMA()`.
 - After a transfer leaves status `Error`/`Timeout`, use `DeInit()` and `SetUp()` to recover. Missing-buffer/DMA rejections do not change object status. DMA preparation does not access NVIC.
@@ -699,8 +711,10 @@ SysStatus result = spi.Send_Receive(tx, rx, 2);   // len counts frames, not byte
 // F4/F7:
 constexpr SPI::DMAReq dma_tx = SPI::_1::DMA::TX_DMA2_Stream3;
 constexpr SPI::DMAReq dma_rx = SPI::_1::DMA::RX_DMA2_Stream0;
-// G0: constexpr SPI::DMAReq dma_tx = DMA1_Channel2_BASE;
-//     constexpr SPI::DMAReq dma_rx = DMA1_Channel3_BASE;
+// G0/G4: constexpr SPI::DMAReq dma_tx = DMA1_Channel2_BASE;
+//        constexpr SPI::DMAReq dma_rx = DMA1_Channel3_BASE;
+// L0: constexpr SPI::DMAReq dma_tx = SPI::_1::DMA::TX_DMA1_Channel3;
+//     constexpr SPI::DMAReq dma_rx = SPI::_1::DMA::RX_DMA1_Channel2;
 constinit SPI spi(SPI::_1::instance, SPI::Direction::TXRX, SPI::_1::SCK::PA5,
                   SPI::_1::MOSI::PA7, SPI::_1::MISO::PA6, PIN{}, dma_tx, dma_rx);
 if (spi.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software) == SysInitStatus::InitOK) {
@@ -714,7 +728,7 @@ SysStatus state = spi.Process();   // Busy until the last frame has left the wir
 - **DMA TC is not the end of the transfer** — `Process()` checks the SPI itself and then does cache, CS and callbacks.
 - F7 cache handover uses System with `Cacheable`; constructor `NonCacheable` skips it for both TX/RX without memory checks. Do not access an active RX buffer or modify TX.
 - `OnComplete()`/`OnError(mask)` run inside `Process()` after cleanup. `IRQ_en()` changes CR2 sources; `SetUp()` owns registration and NVIC.
-- **Slave:** `len` is capacity. The application configures a rising-edge EXTI on NSS and calls `NssReleased()` from it; `Process()` completes the packet in `main`. Extra frames → `IsTruncated()`; after the TX payload, dummy values are sent. On G0 the last RX DMA request must be serviced before the NSS stop. See [SPI.md](SPI.md) for priorities and re-arm rules.
+- **Slave:** `len` is capacity. The application configures a rising-edge EXTI on NSS and calls `NssReleased()` from it; `Process()` completes the packet in `main`. Extra frames → `IsTruncated()`; after the TX payload, dummy values are sent. On G0/G4/L0 the last RX DMA request must be serviced before the NSS stop. See [SPI.md](SPI.md) for priorities and re-arm rules.
 
 ### Frequency divider (BaudRate)
 
@@ -740,6 +754,8 @@ SysStatus state = spi.Process();   // Busy until the last frame has left the wir
 ## 9. TIM
 
 **Files:** `tim.hpp`, `tim.cpp`, `tim_defs.hpp` · **Details:** [TIM.md](TIM.md)
+
+TIM supports F4/F7/G0/L0/G4. In [STEP/DIR mode](TIM.md#stepdir-with-live-speed-changes), `SetFreq(hz)` updates the rate during continuous motion or signed relative moves. An optional second TIM tracks the position and stops relative moves in hardware. In the other frequency-adjustable modes, `SetFreq(hz)` changes the prescaler while stopped, keeping ARR and CCR.
 
 One `TIM` class owns the counter base and configures each channel independently. Pins and optional DMA come from up to four constructor bindings `{pin, dma}`. There are no separate `TIM_PWM`/`PeriodicIRQ`/`InputCapture` classes, no `Output` objects and no `AttachDMA()` (the old classes remain as comments in `tim.hpp`/`tim.cpp`).
 
@@ -820,7 +836,7 @@ if (ws.SetUp(800000, nullptr, 80) == SysInitStatus::InitOK
 
 **Files:** `src/rtc.hpp`, `src/rtc.cpp` · **Details:** [RTC.md](RTC.md)
 
-`RTC_cl` is an object for F4/F7/G0. Override `OnWakeup`, `OnAlarmA`, `OnAlarmB` and `OnTimestamp(const Timestamp&)` in a subclass. Configure from `main` after System/RCC; callbacks never wait or change registrations.
+`RTC_cl` supports F4/F7/G0/L0/G4. Override `OnWakeup`, `OnAlarmA`, `OnAlarmB` and `OnTimestamp(const Timestamp&)` in a subclass. Configure from `main` after System/RCC; callbacks never wait or change registrations.
 
 ```cpp
 class Clock : public RTC_cl {
@@ -831,7 +847,7 @@ static Clock clock;
 if (clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255) == SysInitStatus::InitOK) {   // 1 Hz calendar
     // Set the calendar only when the application really changes the time:
     // clock.SetTime({14, 25, 0});
-    // clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+    // clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
     clock.EnableWakeUpTimer(1);   // (1 + 1) / 1 Hz = 2 seconds
 }
 RTC_cl::RtcTime time;
@@ -842,7 +858,7 @@ clock.GetDateTime(time, date);   // TR then DR: coherent pair, shadow lock relea
 - **Same source after reset** → calendar and dividers are kept (RSF resynchronized).
 - **Different source** → ⚠ the backup domain is reset: **time and backup registers are lost**.
 - A repeated `SetUp()` is an error until `DeInit()`. LSE waits up to 5000 ms, other flags 1000 ms; busy calibration returns `Busy` immediately.
-- Dividers 127/255 turn LSE 32768 Hz into 1 Hz; for nominal LSI 32000 Hz use 127/249 (the old default arguments LSI,127,255 remain and need adjusting for LSI). HSE and its divider are prepared by the caller (G0 uses HSE/32).
+- Use 127/255 for LSE 32768 Hz, 127/249 for nominal LSI 32000 Hz and 124/295 for L0 LSI 37000 Hz. The caller starts HSE and configures the divider on F4/F7/L0. G0/G4 use HSE/32.
 - Setters validate decimal or BCD fields. Alarms use `AlarmConfig` with `Care`/`Ignore` fields (`day` = day of month). WakeUp clocks: /16, /8, /4, /2, ck_spre and 17-bit ck_spre (code 110). Timestamp is read before clearing TSF and has no year. RTC_TS/CALIB pins are prepared by the application.
 - `DeInit()` stops its own events and removes only its registrations; the calendar keeps running.
 
@@ -854,8 +870,8 @@ clock.GetDateTime(time, date);   // TR then DR: coherent pair, shadow lock relea
 
 ### flash_base — low-level access
 
-- F4/F7/G0. `init()` checks the generated bank map against the hardware mode and rejects active bank swap; it never changes option bytes.
-- `erase_sector()` takes a **map index**; `mass_erase()` takes 1/2/3 for bank 1/2/both.
+- F4/F7/G0/G4/L0. `init()` checks the generated bank map against the hardware mode and rejects active bank swap; it never changes option bytes.
+- `erase_sector()` takes a **map index**; `mass_erase()` takes 1/2/3 for bank 1/2/both. On L0 it erases one page at a time.
 - `GetFlashSector(index)` gives `{address, size, bank, number}`: uniform maps are computed, irregular ones come from a table. Config format 4 needs the matching `flash_config.h.in` template.
 
 ```cpp
@@ -904,7 +920,7 @@ if (saved != SysStatus::OK) {
 
 **Files:** `dac.hpp`, `dac.cpp` · **Details:** [DAC.md](DAC.md)
 
-Enable `"drivers": ["DAC"]`. CH1 = PA4, CH2 = PA5 where available.
+Enable `"drivers": ["DAC"]` on F4/F7/G0/L0/G4 devices with DAC1. DAC1 uses PA4 for CH1 and PA5 for CH2 where available. G4 devices with DAC2 expose CH1 on PA6 through `DAC_Module::_2::instance`.
 
 ```cpp
 constinit DAC_Module output(DAC_Module::_1::instance, DAC_Module::CHANNEL::CH1);
@@ -915,10 +931,10 @@ if (output.SetUp() == SysInitStatus::InitOK) {
 output.DeInit();
 ```
 
-- `SetUp()` selects direct buffered 12-bit output, initially 0.
+- `SetUp()` selects direct buffered 12-bit output, initially 0. On G4 it selects `HFSEL` from HCLK and uses SysTick to wait up to 2 ms for `DACxRDY`.
 - `SetValue()`: `NotInit` before setup / after `DeInit()`; `Error` for values > 4095 (previous code kept); `OK` after one register write. Analog start-up/settling time is per the datasheet.
 - A repeated `SetUp()` needs `DeInit()`. `DeInit()` disables only this channel and keeps the other channel, clocks and the pin's analog mode. Copy/move are disabled; the destructor does nothing.
-- F410 has CH1 only; selecting the module on a device without a DAC is a compile error.
+- F410 and some L0 devices have CH1 only. Selecting the module on a device without a DAC is a compile error.
 
 ---
 
@@ -971,11 +987,11 @@ system.hpp
 
 ## Adding a new MCU
 
-1. Add `#include "stm32xxxx.h"` to `system.hpp`.
+1. Select CMSIS and core capabilities in `src/system.hpp`; update the reset-clock constants and family blocks of `System::Init()` in `src/system.cpp`.
 2. Update the peripheral instance/pin/DMA definitions in the relevant `*_defs.hpp` and, if needed, the DMA hardware descriptors in `dma.cpp`.
 3. Add the vector stubs to `irq_registry_config.h`.
-4. Add verified frequency/PLL/power limits to `rcc_defs.hpp`.
-5. If needed, add register-abstraction macros (e.g. `RCC_GPIO_EN_REG` in `gpio.hpp`).
+4. Add verified frequency/PLL/power limits to the matching header in `src/hardware/rcc/`.
+5. Select the matching hardware implementation and device capabilities. GPIO selects clocking and capabilities in `src/hardware/gpio.hpp`; short register operations stay in `gpio.hpp` and `SetUp()` stays in `gpio.cpp`.
 
 ---
 
@@ -987,12 +1003,14 @@ system.hpp
 - **Прерывания.** Обработчики периферии и DMA регистрируются раздельно; ни один не ждёт аппаратуру. SPI по-прежнему завершает асинхронный обмен через `Process()` в основном цикле.
 - **`*_USE_ATOMIC`.** `UART_USE_ATOMIC`, `SPI_USE_ATOMIC`, `ADC_USE_ATOMIC`, `TIM_USE_ATOMIC`, `I2C_USE_ATOMIC`, `DAC_USE_ATOMIC`, `DMA_USE_ATOMIC` и `EXTI_USE_ATOMIC` задаются в своих заголовках. По умолчанию **0** (обычное «прочитать-изменить-записать»); 1 — макросы ST `ATOMIC_*`. После изменения пересоберите драйверы и приложение. Атомарность отдельных операций не согласует целую передачу и владение буфером. Настройки CMake нет.
 - **Флаги DMA.** `GetIRQFlags()` возвращает HT/TC/ошибки одним чтением ISR; разбор — `FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (FEIF в direct mode исключён).
-- **I2C.** DMA из конструктора, callback через наследование, однократная настройка и `DeInit()`; восстановление шины — код приложения. Тайминги считаются при компиляции: `SetUp<clocks, I2C::SPEED::FAST>()` получает ту же `ClockSystem::Config`, что и RCC; перед настройкой аппаратуры сверяется `System::APB1BusClock`. Поиск во время работы и массив на 2560 байт удалены. См. [I2C.md](I2C.md).
+- **I2C (F4/F7/G0/G4/L0).** На L0 чтение ограничено 255 байтами. Fast-mode Plus доступен на поддерживающих его МК с I2C v2. DMA из конструктора, callback через наследование, однократная настройка и `DeInit()`; восстановление шины — код приложения. Тайминги считаются при компиляции: `SetUp<clocks, I2C::SPEED::FAST>()` получает ту же `ClockSystem::Config`, что и RCC; перед настройкой аппаратуры сверяется `System::APB1BusClock`. Поиск во время работы и массив на 2560 байт удалены. См. [I2C.md](I2C.md).
 
 C++20-библиотека поверх CMSIS для семейств **STM32G0**, **STM32F4** и **STM32F7**.
 
+System, GPIO и RCC также поддерживают **STM32L0/G4** с выбором аппаратной реализации при компиляции. На L0 и G4 доступны основная Flash с согласованной картой банков, DMA, USART, SPI, EXTI и ADC. Для ADC на L0/G4 доступны программный запуск, EXTI и триггеры TIM. См. [ADC.md](ADC.md) и [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств).
+
 - **Ядро** (собирается всегда): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
+- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
 
 Библиотека — не самостоятельный CMake-проект: её клонирует и подключает платформа [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) (см. «Подключение и сборка»).
 
@@ -1062,6 +1080,8 @@ C++20-библиотека поверх CMSIS для семейств **STM32G0*
 | DMA | `src/dma.*` | собирается | собирается | собирается |
 | RTC | `src/rtc.*` | собирается | собирается | собирается |
 | EXTI | `src/exti.*` | собирается | собирается | собирается |
+| BXCAN | `src/bxcan.*`, `src/bxcan_defs.hpp` | МК с bxCAN | МК с bxCAN | — |
+| FDCAN | `src/fdcan.*`, `src/fdcan_defs.hpp` | — | — | G0B1/G0C1 |
 | ADC | `src/adc.*` | собирается | собирается | собирается |
 | DAC | `src/dac.*` | собирается | собирается | собирается |
 | I2C | `src/i2c.*` | собирается | собирается | собирается |
@@ -1072,13 +1092,15 @@ C++20-библиотека поверх CMSIS для семейств **STM32G0*
 | DSP | подмножество CMSIS-DSP v1.16.2 | ок | не проверялось | не проверялось |
 | CRC | `crc/crc32.*` (без таблиц и аппаратной периферии — переносимо) | ок | ок | ок |
 
+`FDCAN` также поддерживает STM32G4 с этим контроллером. См. [FDCAN.md](FDCAN.md).
+
 `FILTERS` проверен отдельно: тесты алгоритмов на ПК и компиляция отдельных
 примеров заголовков для Cortex-M4/M7/M0+. Проверены выбор модуля CMake и передача
 пути заголовков; полная сборка прошивки в эту проверку не входила.
 
 Поведение и ограничения каждого модуля описаны в его документе (например, [RTC.md](RTC.md), [ADC.md](ADC.md), [DAC.md](DAC.md), [DMA.md](DMA.md)).
 
-Семейства кроме F4/F7/G0 (в том числе G4) не поддерживаются: задайте `"drivers": null` и пишите под регистры напрямую, либо портируйте библиотеку (см. «Добавление нового МК»).
+Полная библиотека поддерживает F4/F7/G0. Базовые модули, DMA, USART, SPI, EXTI и ADC также собираются на L0 и G4 с поддерживаемой картой Flash. Часть дополнительных драйверов пока ограничена F4/F7/G0. См. [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств) и «Добавление нового МК».
 
 ---
 
@@ -1099,14 +1121,18 @@ C++20-библиотека поверх CMSIS для семейств **STM32G0*
 | [RCC.md](RCC.md) | дерево тактирования: HSI/HSE/PLL, делители шин, задержка Flash, проверка при компиляции |
 | [GPIO.md](GPIO.md) | `PIN`/`PinArray`: кодирование режимов, регистры, bit-banding |
 | [IRQ_Registry.md](IRQ_Registry.md) | единый диспетчер прерываний, регистрация с наследованием и без, вместимость |
-| [DMA.md](DMA.md) | `DMA_Sx`: потоки (F4/F7) и каналы + DMAMUX (G0), таблицы запросов |
+| [DMA.md](DMA.md) | `DMA_Sx`: потоки (F4/F7), DMAMUX (G0/G4) и CSELR (L0) |
 | [UART.md](UART.md) | `USART`: блокирующий/IRQ/DMA, приём пакетов по паузе IDLE |
 | [SPI.md](SPI.md) | `SPI`: master/slave, программный/аппаратный NSS, DMA, `Process()` |
 | [I2C.md](I2C.md) | master, блокирующий/IRQ/DMA, callback, обработка STOP, восстановление шины приложением |
-| [TIM.md](TIM.md) | общий TIM: PWM/захват, энкодер, измерение импульса, ITR, серии импульсов |
+| [TIM.md](TIM.md) | общий TIM: PWM/захват, энкодер, измерение импульса, ITR, серии импульсов, STEP/DIR |
 | [Modbus.md](Modbus.md) | транспорт RS-485, CRC, форматы кадра, ограничения IDLE |
 | [RTC.md](RTC.md) | `RTC_cl`: календарь, таймер пробуждения, будильники, timestamp, калибровка |
 | [EXTI.md](EXTI.md) | внешние прерывания GPIO, callback через наследование, ограничения общих векторов |
+| [BXCAN.md](BXCAN.md) | классический CAN, расчёт таймингов при сборке, фильтры, опрос и IRQ |
+| [FDCAN.md](FDCAN.md) | Classic CAN и CAN FD с BRS на G0/G4, общие такты, фильтры и IRQ |
+| [USB.md](USB.md) | USB Device FS, перечисление через EP0, обмен пакетами и опциональный DMA2 на OTG FS |
+| [USB_CDC.md](USB_CDC.md) | виртуальный последовательный порт USB CDC ACM |
 | [DAC.md](DAC.md) | `DAC_Module`: прямой 12-битный вывод, статусы, время жизни канала |
 | [Flash.md](Flash.md) | `flash_base`/`flash_data`: разблокировка, стирание, запись, журнал записей в одном секторе |
 | [Filters.md](Filters.md) | скользящая сумма, экспоненциальное сглаживание и медиана трёх отсчётов |
@@ -1177,14 +1203,14 @@ constinit USART debug(USART::_1::instance, 115200, USART::_1::TX::PB6, USART::_1
 ### Инициализация
 
 ```cpp
-System::Init();  // ядро + SysTick (1 кГц) от HSI 16 МГц
+System::Init();  // штатная частота + номинальный тик 1 кГц: MSI на L0, HSI16 на остальных
 ```
 
 Вызывайте **первым** в `main()`, до `ClockSystem::Init<config>()`, и проверяйте возвращаемый `SysInitStatus`.
 
 - **Обычный старт:** предполагается состояние тактирования, питания и задержки Flash после аппаратного сброса. Вызывать один раз, до изменения частот.
-- **После загрузчика** (`STM32_USE_BOOTLOADER`, задаётся автоматически при настроенном `bootloader` в `project.json`): F4/F7/G0 возвращаются на HSI 16 МГц с делителями шин /1; G0 также восстанавливает VOS Range 1 перед Flash 0 WS. Ожидание HSI без таймаута; последующие ожидания (VOS/Flash, 100 мс) требуют разрешённых прерываний. Настройки PLL/HSE и прерывания RCC сохраняются.
-- **L0** сохраняет старое предположение о HSI 16 МГц и ничего не восстанавливает.
+- **После загрузчика** (`STM32_USE_BOOTLOADER`, задаётся автоматически при настроенном `bootloader` в `project.json`): F4/F7/G0/G4 возвращаются на HSI16, L0 — на штатный MSI range 5 (2 097 152 Гц). Делители шин становятся /1. G0/G4 восстанавливают VOS Range 1, L0 Range 2 перед Flash 0 WS. Готовность источника и переключение ожидаются без таймаута; последующие ожидания (VOS/Flash, 100 мс) требуют разрешённых прерываний. Настройки PLL/HSE и прерывания RCC сохраняются.
+- **L0** при холодном старте сохраняет штатный MSI и задаёт SysTick 2097 тактов на тик; HSI16 не запускается.
 - База определяет `STM32_STARTUP_ENABLES_FPU`, поэтому `Init()` пропускает настройку FPU, уже выполненную startup. При другом startup уберите это определение, если он сам не включает FPU.
 - На F7 кеши ядра включены; MPU и доступ к внешней памяти: [System.md](System.md#6-mpu-на-stm32f7).
 
@@ -1199,7 +1225,7 @@ uint32_t start = System::GetTick();
 if ((System::GetTick() - start) > 1000) { /* прошла секунда */ }
 ```
 
-### Микросекундные задержки (F4/F7)
+### Микросекундные задержки (F4/F7/G4)
 
 ```cpp
 System::Enable_CYCCNT();   // один раз при старте
@@ -1208,7 +1234,7 @@ System::Delay_us(10);      // 10 мкс через DWT
 
 - `Delay_ms()` требует работающего SysTick, способного прервать вызывающий код, — нельзя ждать при замаскированных тиках или внутри IRQ с равным/более высоким приоритетом. `GetTick()` можно читать где угодно. Ожидание ограничено `0x7FFFFFFF` тиками (~24,9 суток при 1 кГц).
 - `Delay_us()` использует 64-битную арифметику и ограничен `0x7FFFFFFF` тактами ядра. **На G0/L0 нет DWT** — `Delay_us()` там не существует.
-- `SWOTrace()` (F4/F7) неблокирующий и возвращает число байтов, принятых ITM.
+- `SWOTrace()` (F4/F7/G4) неблокирующий и возвращает число байтов, принятых ITM.
 - `DebugTrap()` в Debug сохраняет сообщение, выводит его через блокирующий SWO (если он включён в отладчике), выполняет BKPT и останавливается; в Release — только останавливается. `SetDebugOutput()` удалён.
 
 ### Некешируемые DMA-области
@@ -1233,9 +1259,11 @@ System::TIMxAPB2Clock    // таймеры на APB2
 
 ## 3. RCC / ClockSystem
 
-**Файлы:** `rcc.hpp`, `rcc.cpp`, `rcc_defs.hpp` · **Подробнее:** [RCC.md](RCC.md)
+**Файлы:** `rcc.hpp`, `rcc.cpp`, `src/hardware/rcc/` · **Подробнее:** [RCC.md](RCC.md)
 
 Одна настройка тактирования на аппаратный сброс. Конфигурация — `constexpr`-значение; `Init<config>()` проверяет и рассчитывает всё **при компиляции**. Порядок: `System::Init()` → `ClockSystem::Init<config>()` → периферия.
+
+RCC поддерживает F4/F7/G0/L0/G4. На L0 `Voltage` по умолчанию Range 2; для 32 МГц явно задайте Range 1. Поддерживаются все семь диапазонов MSI и `PLL_MUL/PLL_DIV`. G4 автоматически выбирает normal/boost и при необходимости переключается через AHB /2. См. [примеры L0](RCC.md#l0-диапазон-питания-ручной-pll-и-msi) и [G4](RCC.md#g4-автоматический-normalboost-и-выход-pll-r). Остальные переносы драйверов L0/G4 этим не завершаются.
 
 ### HSI без PLL
 
@@ -1418,9 +1446,9 @@ if (IRQ_Registry::HasHandlers(TIM3_IRQn)) NVIC_EnableIRQ(TIM3_IRQn);
 
 ## 6. DMA
 
-**Файлы:** `dma.hpp`, `dma.cpp`, `dma_requests.hpp` · **Подробнее:** [DMA.md](DMA.md)
+**Файлы:** `dma.hpp`, `dma.cpp` · **Подробнее:** [DMA.md](DMA.md)
 
-Единый API для потоков F4/F7 (`DMA_Stream_TypeDef`) и каналов G0 (`DMA_Channel_TypeDef` + DMAMUX). Драйверы периферии содержат свои `DMA_Sx` внутри — примеры ниже для самостоятельного использования.
+Единый API для потоков F4/F7, каналов G0/G4 с DMAMUX и каналов L0 с CSELR. Примеры самостоятельного DMA на G4/L0 есть в [DMA.md](DMA.md#11-примеры-использования). Драйверы периферии содержат свои `DMA_Sx` внутри — примеры ниже для самостоятельного использования.
 
 - `SetUp()` допускает нулевые счётчик/адреса (подготовка без запуска). Отклоняет занятый канал, неверные поля, невыровненные адреса и счётчик больше 65535.
 - `SetCount()` принимает 1…65535 **элементов**. Методы адресов/счётчика возвращают `NotInit` до настройки, `Busy` при установленном EN, `Error` при неверных аргументах — проверяйте.
@@ -1530,18 +1558,18 @@ void HandleIRQ() override {
 
 ## 7. USART
 
-**Файлы:** `uart.hpp`, `uart.cpp`, `uart_defs.hpp` · **Подробнее:** [UART.md](UART.md)
+**Файлы:** `uart.hpp`, `uart.cpp`, `src/hardware/uart/` · **Подробнее:** [UART.md](UART.md)
 
 **Главное:**
 
-- Oversampling ×16; BRR округляется и проверяется; `SetBaud()` возвращает `SysStatus`. Перед `SetBaud()` дождитесь физического завершения передачи (TC / `OnTC()`).
-- **Конструктор:** `USART(instance, baud, tx, rx, dma_tx = {}, dma_rx = {} [, clock_source])`. На F7/G0 можно выбрать `USART::ClockSource` (по умолчанию PCLK, также SYSCLK, HSI, LSE, если поддерживаются); HSI/LSE запускает вызывающий код, `SetUp()` только проверяет готовность. На F4 всегда PCLK.
+- Обычный USART использует oversampling ×16. У LPUART свой расчёт BRR и доступно 9600 бод от LSE. BRR округляется и проверяется. `SetBaud()` возвращает `SysStatus`. Перед `SetBaud()` дождитесь физического завершения передачи (TC / `OnTC()`).
+- **Конструктор:** `USART(instance, baud, tx, rx, dma_tx = {}, dma_rx = {} [, clock_source])`. На F7/G0/L0/G4 можно выбрать `USART::ClockSource` (по умолчанию PCLK, также SYSCLK, HSI, LSE, если поддерживаются); HSI/LSE запускает вызывающий код, `SetUp()` только проверяет готовность. На F4 всегда PCLK.
 - **Длины:** 0 → `Error`; IRQ/DMA — 1…65535 байт.
 - **DMA** хранятся внутри USART; при `constinit` маршруты проверяются при компиляции; `SetUp()` захватывает и настраивает их. У USART и обоих направлений DMA отдельные обработчики.
-- **Конец пакета по IDLE:** F4/F7 — IDLE запрашивает остановку DMA, прерывание DMA RX публикует длину/кеш/готовность (без ожиданий и без `Process()`). G0 — IDLE отключает DMAR/DMA без ожидания и завершает пакет в прерывании USART; последний запрос DMA должен быть уже обслужен. Ошибочные пакеты отбрасываются.
+- **Конец пакета по IDLE:** F4/F7 — IDLE запрашивает остановку DMA, прерывание DMA RX публикует длину/кеш/готовность (без ожиданий и без `Process()`). G0/G4/L0 — IDLE отключает DMAR/DMA без ожидания и завершает пакет в прерывании USART; последний запрос DMA должен быть уже обслужен. Ошибочные пакеты отбрасываются.
 - **Чтение пакета:** `GetDataReceivedCount()` больше ничего не сбрасывает — после обработки вызовите `ClearDataReceivedFlag()`. Modbus делает это явно ([Modbus.md](Modbus.md)).
 - **Ошибки** останавливают свою операцию и вызывают `OnError(mask)`.
-- **Ограниченная работа в IRQ:** не больше глубины FIFO в каждом направлении за вход (8 слов на G0 с FIFO, иначе 1 байт).
+- **Ограниченная работа в IRQ:** не больше глубины FIFO в каждом направлении за вход (8 слов на G0/G4 с FIFO, иначе 1 байт).
 - Кеш F7 обслуживается через System при политике `Cacheable` по умолчанию. `NonCacheable` в конструкторе пропускает вызовы для TX/RX; пользователь гарантирует некешируемые буферы.
 
 ### Базовое использование
@@ -1616,9 +1644,9 @@ uart.SetBaud(9600);   // после TC; проверить SysStatus
 
 ## 8. SPI
 
-**Файлы:** `spi.hpp`, `spi.cpp`, `spi_defs.hpp` · **Подробнее:** [SPI.md](SPI.md)
+**Файлы:** `spi.hpp`, `spi.cpp`, `src/hardware/spi/` · **Подробнее:** [SPI.md](SPI.md)
 
-- SPI1–SPI6 на F4/F7 и SPI1–SPI3 на G0, если они есть в CMSIS.
+- SPI1–SPI6 на F4/F7, SPI1–SPI3 на G0, SPI1–SPI4 на G4 и SPI1–SPI2 на L0, если они есть в CMSIS.
 - `Direction::TX`/`RX`/`TXRX` и необязательные DMA фиксируются в конструкторе; частота, режим и формат кадра задаются в `SetUp()`.
 - Polling, IRQ и DMA запускаются раздельно. Проверяются обязательные буферы и статус `OK`; для DMA — ещё наличие нужного DMA. Длину (1..65535), ширину/выравнивание буфера и совместимость операции с выводами обеспечивает вызывающий код. Общая подготовка задаёт только программное состояние; источники DMA IRQ настраиваются один раз в `SetUpDMA()`.
 - После обмена со статусом `Error`/`Timeout` восстановление — через `DeInit()` и `SetUp()`. Отказ из-за отсутствующего буфера/DMA не меняет статус объекта. Подготовка DMA не обращается к NVIC.
@@ -1660,8 +1688,10 @@ SysStatus result = spi.Send_Receive(tx, rx, 2);   // len — число кадр
 // F4/F7:
 constexpr SPI::DMAReq dma_tx = SPI::_1::DMA::TX_DMA2_Stream3;
 constexpr SPI::DMAReq dma_rx = SPI::_1::DMA::RX_DMA2_Stream0;
-// G0: constexpr SPI::DMAReq dma_tx = DMA1_Channel2_BASE;
-//     constexpr SPI::DMAReq dma_rx = DMA1_Channel3_BASE;
+// G0/G4: constexpr SPI::DMAReq dma_tx = DMA1_Channel2_BASE;
+//        constexpr SPI::DMAReq dma_rx = DMA1_Channel3_BASE;
+// L0: constexpr SPI::DMAReq dma_tx = SPI::_1::DMA::TX_DMA1_Channel3;
+//     constexpr SPI::DMAReq dma_rx = SPI::_1::DMA::RX_DMA1_Channel2;
 constinit SPI spi(SPI::_1::instance, SPI::Direction::TXRX, SPI::_1::SCK::PA5,
                   SPI::_1::MOSI::PA7, SPI::_1::MISO::PA6, PIN{}, dma_tx, dma_rx);
 if (spi.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software) == SysInitStatus::InitOK) {
@@ -1675,7 +1705,7 @@ SysStatus state = spi.Process();   // Busy, пока последний кадр
 - **DMA TC — это ещё не конец обмена**: `Process()` проверяет сам SPI, затем обслуживает кеш, CS и callback.
 - Кеш F7 обслуживается через System при `Cacheable`; `NonCacheable` в конструкторе пропускает вызовы для TX/RX без проверки памяти. Не обращайтесь к активному RX-буферу и не меняйте TX.
 - `OnComplete()`/`OnError(mask)` вызываются внутри `Process()` после очистки. `IRQ_en()` меняет источники в CR2; регистрацией и NVIC управляет `SetUp()`.
-- **Slave:** `len` — вместимость. Приложение настраивает EXTI по нарастающему фронту NSS и вызывает из него `NssReleased()`; `Process()` завершает пакет в `main`. Лишние кадры → `IsTruncated()`; после TX-данных передаются пустые кадры. На G0 последний запрос RX DMA должен быть обслужен до остановки по NSS. Приоритеты и правила повторного запуска — в [SPI.md](SPI.md).
+- **Slave:** `len` — вместимость. Приложение настраивает EXTI по нарастающему фронту NSS и вызывает из него `NssReleased()`; `Process()` завершает пакет в `main`. Лишние кадры → `IsTruncated()`; после TX-данных передаются пустые кадры. На G0/G4/L0 последний запрос RX DMA должен быть обслужен до остановки по NSS. Приоритеты и правила повторного запуска — в [SPI.md](SPI.md).
 
 ### Делитель частоты (BaudRate)
 
@@ -1701,6 +1731,8 @@ SysStatus state = spi.Process();   // Busy, пока последний кадр
 ## 9. TIM
 
 **Файлы:** `tim.hpp`, `tim.cpp`, `tim_defs.hpp` · **Подробнее:** [TIM.md](TIM.md)
+
+TIM поддерживает F4/F7/G0/L0/G4. В [режиме STEP/DIR](TIM.md#stepdir-со-сменой-скорости-на-ходу) `SetFreq(hz)` меняет скорость на ходу при непрерывном и относительном движении. Необязательный второй TIM ведёт счёт координаты и аппаратно завершает относительные перемещения. В остальных режимах с настройкой частоты `SetFreq(hz)` меняет предделитель остановленного таймера, сохраняя ARR и CCR.
 
 Один класс `TIM` владеет базой счётчика и независимо настраивает каждый канал. Выводы и необязательные DMA задаются до четырьмя привязками `{вывод, dma}` в конструкторе. Отдельных классов `TIM_PWM`/`PeriodicIRQ`/`InputCapture`, объектов `Output` и `AttachDMA()` нет (старые классы оставлены комментариями в `tim.hpp`/`tim.cpp`).
 
@@ -1781,7 +1813,7 @@ if (ws.SetUp(800000, nullptr, 80) == SysInitStatus::InitOK
 
 **Файлы:** `src/rtc.hpp`, `src/rtc.cpp` · **Подробнее:** [RTC.md](RTC.md)
 
-`RTC_cl` — объект для F4/F7/G0. Переопределите `OnWakeup`, `OnAlarmA`, `OnAlarmB` и `OnTimestamp(const Timestamp&)` в наследнике. Настраивайте из `main` после System/RCC; callback ничего не ждут и не меняют регистрации.
+`RTC_cl` поддерживает F4/F7/G0/L0/G4. Переопределите `OnWakeup`, `OnAlarmA`, `OnAlarmB` и `OnTimestamp(const Timestamp&)` в наследнике. Настраивайте из `main` после System/RCC; callback ничего не ждут и не меняют регистрации.
 
 ```cpp
 class Clock : public RTC_cl {
@@ -1792,7 +1824,7 @@ static Clock clock;
 if (clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255) == SysInitStatus::InitOK) {   // календарь 1 Гц
     // Устанавливайте календарь, только когда приложение действительно меняет время:
     // clock.SetTime({14, 25, 0});
-    // clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+    // clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
     clock.EnableWakeUpTimer(1);   // (1 + 1) / 1 Гц = 2 секунды
 }
 RTC_cl::RtcTime time;
@@ -1803,7 +1835,7 @@ clock.GetDateTime(time, date);   // TR, затем DR: согласованна�
 - **Тот же источник после сброса** → календарь и делители сохраняются (RSF синхронизируется заново).
 - **Другой источник** → ⚠ сбрасывается backup-домен: **время и backup-регистры теряются**.
 - Повторный `SetUp()` — ошибка до `DeInit()`. LSE ждём до 5000 мс, остальные флаги — до 1000 мс; занятая калибровка сразу возвращает `Busy`.
-- Делители 127/255 превращают LSE 32768 Гц в 1 Гц; для номинального LSI 32000 Гц используйте 127/249 (старые аргументы по умолчанию LSI,127,255 сохранены и для LSI требуют корректировки). HSE и его делитель готовит вызывающий код (на G0 — HSE/32).
+- Для LSE 32768 Гц используйте делители 127/255, для номинального LSI 32000 Гц — 127/249, для LSI 37000 Гц на L0 — 124/295. Вызывающий код запускает HSE и настраивает его делитель на F4/F7/L0. На G0/G4 используется HSE/32.
 - Установка времени/даты проверяет десятичные или BCD-поля. Будильники используют `AlarmConfig` с полями `Care`/`Ignore` (`day` — число месяца). Источники таймера пробуждения: /16, /8, /4, /2, ck_spre и 17-битный ck_spre (код 110). Timestamp читается до сброса TSF и не содержит года. Выводы RTC_TS/CALIB готовит приложение.
 - `DeInit()` останавливает свои события и удаляет только свои регистрации; календарь продолжает идти.
 
@@ -1815,8 +1847,8 @@ clock.GetDateTime(time, date);   // TR, затем DR: согласованна�
 
 ### flash_base — низкоуровневый доступ
 
-- F4/F7/G0. `init()` сверяет сгенерированную карту банков с аппаратным режимом и отклоняет активный bank swap; option bytes никогда не меняет.
-- `erase_sector()` принимает **индекс карты**; `mass_erase()` — 1/2/3 для банка 1/2/обоих.
+- F4/F7/G0/G4/L0. `init()` сверяет сгенерированную карту банков с аппаратным режимом и отклоняет активный bank swap; option bytes никогда не меняет.
+- `erase_sector()` принимает **индекс карты**; `mass_erase()` — 1/2/3 для банка 1/2/обоих. На L0 стирание выполняется постранично.
 - `GetFlashSector(index)` возвращает `{address, size, bank, number}`: равномерные карты вычисляются, неравномерные берутся из таблицы. Формат конфигурации 4 требует согласованного шаблона `flash_config.h.in`.
 
 ```cpp
@@ -1865,7 +1897,7 @@ if (saved != SysStatus::OK) {
 
 **Файлы:** `dac.hpp`, `dac.cpp` · **Подробнее:** [DAC.md](DAC.md)
 
-Подключение: `"drivers": ["DAC"]`. CH1 — PA4, CH2 — PA5 (при наличии).
+Подключение `"drivers": ["DAC"]` доступно на МК F4/F7/G0/L0/G4 с DAC1. У DAC1 CH1 — PA4, CH2 — PA5 при наличии. На G4 с DAC2 канал CH1 на PA6 задаётся через `DAC_Module::_2::instance`.
 
 ```cpp
 constinit DAC_Module output(DAC_Module::_1::instance, DAC_Module::CHANNEL::CH1);
@@ -1876,10 +1908,10 @@ if (output.SetUp() == SysInitStatus::InitOK) {
 output.DeInit();
 ```
 
-- `SetUp()` выбирает прямой 12-битный вывод с буфером, начальный код 0.
+- `SetUp()` выбирает прямой 12-битный вывод с буфером, начальный код 0. На G4 метод выбирает `HFSEL` по HCLK и ждёт `DACxRDY` до 2 мс с работающим SysTick.
 - `SetValue()`: `NotInit` до настройки / после `DeInit()`; `Error` при значении > 4095 (прежний код сохраняется); `OK` после одной записи в регистр. Время запуска/установления аналоговой части — по datasheet.
 - Повторный `SetUp()` требует `DeInit()`. `DeInit()` выключает только этот канал и сохраняет второй канал, тактирование и аналоговый режим вывода. Копирование/перемещение запрещены; деструктор ничего не делает.
-- У F410 есть только CH1; подключение модуля на МК без ЦАП — ошибка компиляции.
+- У F410 и части L0 есть только CH1. Подключение модуля на МК без ЦАП — ошибка компиляции.
 
 ---
 
@@ -1932,8 +1964,8 @@ system.hpp
 
 ## Добавление нового МК
 
-1. Добавить `#include "stm32xxxx.h"` в `system.hpp`.
+1. Выбрать CMSIS и возможности ядра в `src/system.hpp`; обновить константы штатного тактирования и семейные блоки `System::Init()` в `src/system.cpp`.
 2. Обновить описания instance/выводов/DMA в соответствующих `*_defs.hpp` и при необходимости аппаратные дескрипторы DMA в `dma.cpp`.
 3. Добавить заглушки векторов в `irq_registry_config.h`.
-4. Добавить проверенные пределы частот/PLL/питания в `rcc_defs.hpp`.
-5. При необходимости добавить макросы регистровых абстракций (например, `RCC_GPIO_EN_REG` в `gpio.hpp`).
+4. Добавить проверенные пределы частот/PLL/питания в заголовок нужного семейства в `src/hardware/rcc/`.
+5. Выбрать соответствующую аппаратную реализацию и возможности устройства. GPIO выбирает тактирование и возможности в `src/hardware/gpio.hpp`; короткие операции с регистрами остаются в `gpio.hpp`, а `SetUp()` — в `gpio.cpp`.

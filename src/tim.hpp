@@ -90,6 +90,15 @@ struct TIM_PIN {
 #if defined(TIM17_BASE)
 		case TIM17_BASE:
 #endif
+#if defined(TIM20_BASE)
+		case TIM20_BASE:
+#endif
+#if defined(TIM21_BASE)
+		case TIM21_BASE:
+#endif
+#if defined(TIM22_BASE)
+		case TIM22_BASE:
+#endif
 			break;
 		default: STM32_CONFIG_ERROR("TIM_PIN: timer is not available on this device");
 		}
@@ -166,11 +175,12 @@ public:
 		IRQn_Type irq_up, irq_cc;
 		bool has_bdtr;
 		uint8_t channel_count;
+		uint8_t number;
 		uint32_t arr_max;
 	};
 #include "tim_defs.hpp"
 
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 	using DMAReq = uintptr_t;
 #else
 	using DMAReq = DMA_Sx::DMAReq;
@@ -186,13 +196,13 @@ public:
 	 * No MMIO access or DMA acquisition. Bindings have no reassignment API.
 	 * Use constinit: wrong/duplicate channels and DMA without a pin are compile errors.
 	 * Named pins are consteval-checked; package bonding remains a caller check.
-	 * F4/F7 take a named Req; G0 takes a physical channel and derives its request.
+	 * F4/F7/L0 take a named Req; G0/G4 take a physical channel and derive its request.
 	 * Route validation is done in the constructor; the existing channel map is shared.
-	 * counter is the second TIM for finite quadrature generation. It is fixed
+	 * counter is the second TIM for quadrature generation or STEP position. It is fixed
 	 * here, not attached later. Construct it first and keep it alive throughout
 	 * the generator's use. Init checks the normal TRGO/ITR connection;
 	 * no hardware or registry resources of either TIM are acquired here.
-	 * SetUpQuadrature initializes/reserves that counter; generator DeInit
+	 * SetUpQuadrature and SetUpStep initialize/reserve that counter; generator DeInit
 	 * releases it. Do not configure/use it independently during this interval.
 	 * cache_policy defaults to Cacheable (any buffer), shared by all channels.
 	 * NonCacheable skips cache calls; caller guarantees DTCM/non-cacheable MPU RAM.
@@ -212,11 +222,11 @@ public:
 					{instance.periph, ChannelBinding(1, c0, c1, c2, c3)},
 					{instance.periph, ChannelBinding(2, c0, c1, c2, c3)},
 					{instance.periph, ChannelBinding(3, c0, c1, c2, c3)}},
-		  _dma_irq0(*this), _dma_irq1(*this), _dma_irq2(*this), _dma_irq3(*this)
+		  _update_irq(*this), _dma_irq0(*this), _dma_irq1(*this), _dma_irq2(*this), _dma_irq3(*this)
 	{
 		uint8_t seen = 0;
 		for (const ChannelConfig& cfg : {c0, c1, c2, c3}) {
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 			const bool has_dma = cfg.dma != 0;
 #else
 			const bool has_dma = cfg.dma.stream || cfg.dma.ch || cfg.dma.periph_base;
@@ -236,7 +246,7 @@ public:
 				if (other.pin.IsValid() && other.pin.channel != cfg.pin.channel
 					&& DMA_Sx::SameResource(cfg.dma, other.dma))
 					STM32_CONFIG_ERROR("TIM: channels require different DMA resources");
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 			if (has_dma && !DMA_Sx::ValidResource(cfg.dma))
 				STM32_CONFIG_ERROR("TIM: invalid physical DMA channel");
 			if (has_dma && !DmaRequest(instance.periph, cfg.pin.channel))
@@ -326,6 +336,27 @@ public:
 	SysInitStatus SetUpPulseBurst(Channel ch, uint32_t freq, uint32_t period,
 		void (*cb)(void) = nullptr);
 	SysStatus RunPulses(uint32_t count);
+
+	/**
+	 * @brief Reserve this TIM as a STEP output. high_us sets the minimum HIGH time.
+	 * @param dir Optional GPIO driven LOW for positive and HIGH for negative motion.
+	 *        Keep the PIN alive until DeInit. Without it, the caller drives DIR.
+	 * The constructor's optional counter needs TRGO/ITR in both directions.
+	 * It counts completed pulses in both directions and retains CNT between commands.
+	 * Call StartStep for continuous motion or Move for relative positioning.
+	 * Choose a frequency that leaves enough LOW time for the DIR and gate signals.
+	 * @pre Main only; serialize commands. Stop is immediate.
+	 */
+	SysInitStatus SetUpStep(Channel ch, uint32_t freq, uint32_t high_us, PIN* dir = nullptr);
+	/// Start continuous STEP output. reverse selects negative motion.
+	SysStatus StartStep(bool reverse = false);
+	/// Move by a signed number of steps from the current position. Requires a second TIM.
+	/// The position counter gates the generator at its compare target; poll StepRunning.
+	SysStatus Move(int32_t steps);
+	/// Signed position in the counter's native width. Returns zero without a STEP counter.
+	int32_t GetPosition() const;
+	/// True while a continuous or finite STEP command is active.
+	bool StepRunning() const;
 
 	/**
 	 * @brief Whole-timer hardware counter, clocked by source TIM TRGO over ITR.
@@ -423,9 +454,14 @@ public:
 	/// Change only this timer's interrupt source; registry and NVIC belong to setup.
 	/// A generator-owned counter's completion source is managed by GenPulse.
 	void IRQ_en(IRQ irq, FunctionalState en);
-	void Start() { if (TIMx) TIM_SET_BIT(TIMx->CR1, TIM_CR1_CEN); }
+	void Start() {
+		if (!TIMx) return;
+		if (_mode == Mode::Step) { (void)StartStep(); return; }
+		TIM_SET_BIT(TIMx->CR1, TIM_CR1_CEN);
+	}
 	void Stop() {
 		if (!TIMx) return;
+		if (_mode == Mode::Step) { StopStep(); return; }
 		TIM_CLEAR_BIT(TIMx->CR1, TIM_CR1_CEN);
 		if (_mode == Mode::Quadrature) _counter->Stop();
 	}
@@ -436,6 +472,18 @@ public:
 	uint32_t GetCounterClock() const { return TIMx ? *_instance.bus_clk / (TIMx->PSC + 1U) : 0U; }
 	uint32_t Count() const { return TIMx ? TIMx->CNT : 0U; }
 	void Reset() { if (TIMx) TIMx->CNT = 0; }
+
+	/**
+	 * @brief Set the frequency in Hz. STEP updates PSC and ARR at a period boundary.
+	 * Other modes require a stopped timer and keep ARR and CCR values.
+	 * Quadrature uses complete A/B cycles per second, as in SetUpQuadrature().
+	 * SetFreq writes PSC; the next Update loads it. RunPulses() and GenPulse()
+	 * load it before generating their first pulse. On normal Start() the first
+	 * PWM period can still use the previous divider.
+	 * @return OK, NotInit, Busy while running outside STEP, or Error for an invalid rate
+	 *         or a timer driven by an external counter/encoder input.
+	 */
+	SysStatus SetFreq(uint32_t hz);
 
 	/// PWM values only; NotInit/Error/Busy or OK. Percent is clamped at 100.
 	SysStatus SetDuty(Channel ch, uint32_t percent);
@@ -493,7 +541,7 @@ private:
 			if (cfg.pin.IsValid() && cfg.pin.channel == ch) return cfg;
 		return {};
 	}
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 	static constexpr uint32_t DmaRequest(uintptr_t timer, uint32_t ch);
 #else
 	static constexpr bool DmaMatches(uintptr_t timer, uint32_t ch, DMAReq req);
@@ -505,7 +553,7 @@ private:
 		DMA_Sx dma;
 		constexpr ChannelState(uintptr_t timer, ChannelConfig cfg)
 			: port(cfg.pin.port), pin(cfg.pin.pin), af(cfg.pin.af),
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 			  dma(cfg.dma, cfg.dma ? DmaRequest(timer, cfg.pin.channel) : 0U)
 #else
 			  dma(cfg.dma)
@@ -518,12 +566,14 @@ private:
 	uint8_t _channels_used = 0;
 	uint8_t _pwm_channels = 0;
 	uint8_t _capture_channels = 0;
-	enum class Mode : uint8_t { Base, Encoder, Quadrature, Burst, Counter };
+	enum class Mode : uint8_t { Base, Encoder, Quadrature, Burst, Counter, Step, StepPosition };
 	Mode _mode = Mode::Base;
 	bool _slave_set = false;
 	bool _opm_set = false;
 	uint8_t _quadrature_a = 0, _quadrature_b = 0;
+	uint8_t _step_channel = 0;
 	TIM* _master = nullptr; // Only hardware-counter mode needs a retained source.
+	PIN* _step_dir = nullptr;
 	volatile bool _dma_error[4]{};
 	bool _period_explicit = false;
 	bool _trigger_set = false;
@@ -534,6 +584,15 @@ private:
 		SysStatus::NotInit, SysStatus::NotInit, SysStatus::NotInit, SysStatus::NotInit
 	};
 	bool DmaOwned(uint32_t ch) const { return _dma_status[ch] != SysStatus::NotInit; }
+
+	class UpdateIRQ final : public IIRQHandler {
+	public:
+		constexpr explicit UpdateIRQ(TIM& tim) : _tim(tim) {}
+		void HandleIRQ() override { _tim.HandleUpdateIRQ(); }
+	private:
+		TIM& _tim;
+	};
+	UpdateIRQ _update_irq;
 
 	// Four fixed adapters: no DMA scan and no run-time channel index in the adapter.
 	template<unsigned N> class DmaIRQ final : public IIRQHandler {
@@ -553,11 +612,17 @@ private:
 	}
 	SysInitStatus Init();
 	SysInitStatus SetFrequency(uint32_t freq, uint32_t arr);
+	SysStatus SetStepFreq(uint32_t hz);
+	void SetStepOutput(uint32_t mode);
+	void LaunchStep(bool reverse, bool relative, uint32_t target);
+	void StopStep();
 	SysInitStatus SetUpDMA(uint32_t ch);
-	struct ITRInfo { TIM_TypeDef* slave; TIM_TypeDef* source[4]; };
-	static const ITRInfo itr_table[];
+	// Returns the encoded TS field or -1 for an unavailable route.
 	static int FindITR(TIM_TypeDef* source, TIM_TypeDef* slave);
 	bool CanUseSource(const TIM* source) const;
+	bool HasPWM(uint32_t ch) const {
+		return ch < _instance.channel_count && (_pwm_channels & (1U << ch));
+	}
 	SysStatus StartDMA(Channel ch, const void* data, uint32_t len, DMA_Sx::SIZE width);
 	bool CanSetUpChannel(uint32_t ch) const {
 		return TIMx && _mode == Mode::Base && ch < _instance.channel_count && !(TIMx->CR1 & TIM_CR1_CEN)
@@ -568,6 +633,7 @@ private:
 			+ ch * sizeof(uint32_t));
 	}
 	void HandleIRQ() override final;
+	void HandleUpdateIRQ();
 	void HandleDmaIRQ(uint32_t ch);
 };
 

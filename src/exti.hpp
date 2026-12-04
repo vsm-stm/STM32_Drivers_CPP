@@ -1,6 +1,6 @@
 /**
  * @file exti.hpp
- * @brief One external GPIO interrupt line, STM32F4/F7/G0.
+ * @brief One external GPIO interrupt line, STM32F4/F7/G0/G4/L0.
  *
  * PIN and Rising/Falling/Both selection are fixed by the constructor. After
  * System/RCC initialization, SetUp configures the GPIO input/pull, selects its
@@ -8,9 +8,9 @@
  * per line number: PA0 and PB0 cannot own EXTI0 simultaneously.
  *
  * Each object registers separately in IRQ_Registry, including on shared vectors.
- * IRQ_MAX_SHARED defaults to 3 in irq_registry_settings.hpp. G0 lines 4..15 use
+ * IRQ_MAX_SHARED defaults to 3 in irq_registry_settings.hpp. G0/L0 lines 4..15 use
  * one vector: at the default capacity, a fourth object on it returns InitError.
- * F4/F7 lines 5..9 and 10..15 also share vectors and have the same row limit.
+ * F4/F7/G4 lines 5..9 and 10..15 also share vectors and have the same row limit.
  * No capacity changes or separate callback tables are made by this driver.
  *
  * SetUp/DeInit run in main; callbacks must not change registration or setup.
@@ -43,8 +43,8 @@
 #include "gpio.hpp"
 #include "irq_registry.hpp"
 
-#if !defined(STM32F4) && !defined(STM32F7) && !defined(STM32G0)
-#error "EXTI_Line supports STM32F4/F7/G0 only."
+#if !defined(STM32F4) && !defined(STM32F7) && !defined(STM32G0) && !defined(STM32G4) && !defined(STM32L0)
+#error "EXTI_Line supports STM32F4/F7/G0/G4/L0 only."
 #endif
 
 // Control-register operations only. Pending flags are always direct W1C writes.

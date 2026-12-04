@@ -25,7 +25,7 @@
 
 ## 1. Why This Is Needed and Ownership
 
-`RTC_cl` drives the real-time clock on F4/F7/G0:
+`RTC_cl` drives the real-time clock on F4/F7/G0/L0/G4:
 
 - calendar (time and date);
 - periodic wake-up timer;
@@ -58,9 +58,10 @@ f_calendar = f_RTCCLK / ((PREDIV_A + 1) * (PREDIV_S + 1))
 
 | Source | Dividers for 1 Hz | Notes |
 | --- | --- | --- |
-| LSE 32768 Hz | 127 / 255 | default dividers |
-| LSI nominal 32000 Hz | 127 / 249 | default 127/255 would give ≈ 0.97656 Hz; real LSI frequency varies with chip, temperature and supply |
-| HSE | application-chosen | HSE must already be running; on F4/F7 the application chooses RTCPRE, on G0 the input is HSE/32 |
+| LSE 32768 Hz | 127 / 255 | external 32.768 kHz clock |
+| LSI nominal 32000 Hz | 127 / 249 | F4/F7/G0/G4. The real LSI frequency varies with chip, temperature and supply. |
+| LSI nominal 37000 Hz | 124 / 295 | L0. The same oscillator tolerance applies. |
+| HSE | application-chosen | Prepare HSE and RTCPRE on F4/F7/L0. On L0 set RTCPRE while HSE is off. G0/G4 use HSE/32. |
 
 The driver starts LSI/LSE itself and keeps the board's LSE drive-strength setting (it does not force maximum drive).
 
@@ -75,7 +76,7 @@ The driver starts LSI/LSE itself and keeps the board's LSE drive-strength settin
 
 > ⚠ **Changing the source resets the backup domain:** time, backup registers and other domain settings are lost, and a later `InitError` cannot bring them back. The reset also stops LSE — consider other users of LSE/backup domain.
 
-In both cases old Alarm/WUT/Timestamp events and their interrupts are disabled; enable the ones you need again.
+Successful setup disables the previous Alarm/WUT/Timestamp events. Enable the ones you need again. An incompatible retained format is rejected before the event settings are changed.
 
 **Timeouts** (through `System::WaitBits`):
 
@@ -94,7 +95,7 @@ Write protection (WPR) is restored on every exit, including timeouts. A busy cal
 
 ```cpp
 SysStatus t = clock.SetTime({14, 25, 0});
-SysStatus d = clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);   // 26 May 2022
+SysStatus d = clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday); // 26 May 2022
 ```
 
 - All ranges are checked: hours, minutes, seconds, month, day (with month length and leap years), weekday (Monday = 1 … Sunday = 7). Invalid input is not written.
@@ -135,7 +136,7 @@ clock.DisableWakeUpTimer();
 | 100 | ck_spre (calendar 1 Hz), 16-bit counter |
 | 110 | ck_spre, counter extended by 65536 |
 
-Codes 101/111 are rejected.
+Codes 101/111 are rejected. With code 011 (RTCCLK/2) the counter must be at least 1.
 
 **`EnableWakeUpTimer()`:** disables WUTE/WUTIE, waits for WUTWF (≤ 1000 ms), writes the configuration, clears old flags, then registers and enables the event. On timeout or registration failure the timer stays off. Returns `SysStatus`.
 
@@ -189,7 +190,7 @@ clock.EnableTimestamp(DISABLE);
 - The **RTC_TS pin** (usually PC13), its availability in your package and alternate routing are the application's job. This is not GPIO EXTI; internal TAMP events are not configured.
 - Use **either** polling **or** the interrupt for a given capture, not both.
 
-**How a capture is read:** TSTR/TSDR/TSSSR are read **before** TSF is cleared (clearing TSF releases the capture). The interrupt passes a snapshot to `OnTimestamp()`:
+**How a capture is read:** TSTR/TSDR/TSSSR are read before clearing TSF. The driver checks TSOVF after clearing TSF, then clears TSOVF if present. The interrupt passes the resulting snapshot to `OnTimestamp()`:
 
 - the reference is valid only during the call — copy it if you need it later;
 - no need to re-read the registers in the callback.
@@ -212,16 +213,18 @@ clock.EnableTimestamp(DISABLE);
 | --- | --- |
 | G0 | `RTC_TAMP_IRQn`, internal EXTI19 |
 | F4/F7 | `RTC_Alarm_IRQn`/EXTI17, `RTC_WKUP_IRQn`/EXTI22, `TAMP_STAMP_IRQn`/EXTI21 |
+| L0 | `RTC_IRQn` for all RTC events. Alarm/EXTI17, WakeUp/EXTI20, Timestamp/EXTI19. |
+| G4 | `RTC_Alarm_IRQn`/EXTI17, `RTC_WKUP_IRQn`/EXTI20, `RTC_TAMP_LSECSS_IRQn`/EXTI19 |
 
-On F4/F7 give all three RTC vectors the **same preemption priority** — they serve one hardware block and must not interrupt each other.
+On F4/F7/G4 give all three RTC vectors the **same preemption priority** so their handlers run in sequence.
 
 **Registration:**
 
 - The first enabled source registers the object (regardless of the current NVIC state).
 - Registry full → `InitError` from `IRQ_en()` or `Error` from the event-configuration call.
-- Enabling more sources does not create duplicate registrations.
+- Enabling more sources reuses the existing registration on a shared vector. On L0 each new event route unmasks its EXTI line even when `RTC_IRQn` is already registered.
 
-**Handler:** takes one snapshot of CR and event flags, handles only enabled sources, acknowledges its flags **before** calling callbacks (F4/F7: rc_w0 writes that keep other flags, including TAMP; G0: SCR). It never waits.
+**Handler:** F4/F7/L0 check `CR` and the event flags in `ISR`. G0/G4 read the enabled pending sources from `MISR`. Each flag is acknowledged before its callback. Timestamp alone needs a follow-up overflow check in the raw status register.
 
 **Rules:**
 
@@ -232,7 +235,7 @@ On F4/F7 give all three RTC vectors the **same preemption priority** — they se
 **`DeInit()`:**
 
 - disables its own alarms, wake-up timer, timestamp and calibration output;
-- removes only its own registrations and keeps NVIC enabled for remaining handlers (on F4/F7, EXTI21 stays on if TAMP_STAMP still has handlers; G0 TAMP uses its own internal EXTI21);
+- removes its registrations and preserves the shared Timestamp EXTI route for remaining handlers. G0 TAMP uses its own internal EXTI21;
 - **keeps** the calendar, clock source, calibration and backup registers;
 - `SetUp()` may be called again afterwards.
 
@@ -305,7 +308,7 @@ SysInitStatus status = clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255);
 ```cpp
 if (status == SysInitStatus::InitOK) {
     SysStatus t = clock.SetTime({14, 25, 0});
-    SysStatus d = clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+    SysStatus d = clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
 }
 RTC_cl::RtcTime time;
 RTC_cl::RtcDate date;
@@ -350,7 +353,7 @@ Check every returned status.
 
 ### Inherited WakeUp, alarm and timestamp notifications
 
-Call System::Init first; keep the RTC object alive. This example uses nominal LSI with dividers 127/249, a two-second wakeup and a daily alarm. Precision depends on the actual oscillator. Alarm B uses EnableAlarm_B with the same AlarmConfig. OnTimestamp receives an already-copied snapshot; copy any data needed later, because the callback reference is temporary. EnableTimestamp configures RTC capture, not the package pin; configure the actual TS input separately. Use IRQ_en(TS, DISABLE) plus GetTimestamp for polling instead. Calibration and COE output do not configure their output pins. SetTime/SetDate below illustrate explicitly setting the calendar; omit them on subsequent boots when retained time must survive.
+Call System::Init first; keep the RTC object alive. This example uses nominal LSI, a two-second wakeup and a daily alarm. The L0 example uses 124/295 for 37 kHz. The other families use 127/249 for 32 kHz. Precision depends on the actual oscillator. Alarm B uses EnableAlarm_B with the same AlarmConfig. OnTimestamp receives an already-copied snapshot; copy any data needed later, because the callback reference is temporary. EnableTimestamp configures RTC capture, not the package pin; configure the actual TS input separately. Use IRQ_en(TS, DISABLE) plus GetTimestamp for polling instead. Calibration and COE output do not configure their output pins. SetTime/SetDate below illustrate explicitly setting the calendar; omit them on subsequent boots when retained time must survive.
 
 ```cpp
 #include "rtc.hpp"
@@ -368,7 +371,12 @@ protected:
 };
 Calendar clock;
 void Setup() {
-    if (clock.SetUp(RTC_cl::CLK_Source::LSI, 127, 249) != SysInitStatus::InitOK)
+#if defined(STM32L0)
+    constexpr uint32_t prediv_a = 124, prediv_s = 295;
+#else
+    constexpr uint32_t prediv_a = 127, prediv_s = 249;
+#endif
+    if (clock.SetUp(RTC_cl::CLK_Source::LSI, prediv_a, prediv_s) != SysInitStatus::InitOK)
         System::DebugTrap("RTC");
     if (clock.SetDate({1, 11, 26}, RTC_cl::WeekDay::Sunday) != SysStatus::OK ||
         clock.SetTime({12, 0, 0}) != SysStatus::OK ||
@@ -409,6 +417,8 @@ void ReadCoherent() {
 - [ST F4 HAL RTC: shadow, initialization and alarm API](https://github.com/STMicroelectronics/stm32f4xx-hal-driver/blob/master/Src/stm32f4xx_hal_rtc.c)
 - [ST G0 HAL RTC ex: timestamp read before clearing TSF](https://github.com/STMicroelectronics/stm32g0xx-hal-driver/blob/master/Src/stm32g0xx_hal_rtc_ex.c)
 - [RM0390: WUCKSEL and MASKSS](https://www.st.com/resource/en/reference_manual/dm00135183.pdf)
+- [ST RM0376 — RTC clock and EXTI on L0](https://www.st.com/resource/en/reference_manual/DM00108281.pdf)
+- [ST RM0440 — RTC and EXTI on G4](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf)
 - [System.md](System.md)
 - [IRQ_Registry.md](IRQ_Registry.md)
 - [EXTI.md](EXTI.md)
@@ -436,7 +446,7 @@ void ReadCoherent() {
 
 ## 1. Зачем это нужно и модель работы
 
-`RTC_cl` управляет часами реального времени на F4/F7/G0:
+`RTC_cl` управляет часами реального времени на F4/F7/G0/L0/G4:
 
 - календарь (время и дата);
 - периодический таймер пробуждения (WakeUp);
@@ -484,9 +494,10 @@ f_календаря = f_RTCCLK / ((PREDIV_A + 1) * (PREDIV_S + 1))
 
 | Источник | Делители для 1 Гц | Примечание |
 | --- | --- | --- |
-| LSE 32768 Гц | 127 / 255 | делители по умолчанию |
-| LSI, номинал 32000 Гц | 127 / 249 | с 127/255 получится ≈ 0,97656 Гц; реальная частота LSI зависит от экземпляра, температуры и питания |
-| HSE | выбирает приложение | HSE должен быть уже запущен; на F4/F7 приложение задаёт RTCPRE, на G0 вход — HSE/32 |
+| LSE 32768 Гц | 127 / 255 | внешний источник 32,768 кГц |
+| LSI, номинал 32000 Гц | 127 / 249 | F4/F7/G0/G4. Реальная частота LSI зависит от экземпляра, температуры и питания. |
+| LSI, номинал 37000 Гц | 124 / 295 | L0. Допуск частоты генератора сохраняется. |
+| HSE | выбирает приложение | Приложение готовит HSE и RTCPRE на F4/F7/L0. На L0 делитель задаётся при выключенном HSE. На G0/G4 вход — HSE/32. |
 
 LSI/LSE драйвер запускает сам и сохраняет заданную платой мощность драйвера LSE (максимальную принудительно не выбирает).
 
@@ -501,7 +512,7 @@ LSI/LSE драйвер запускает сам и сохраняет зада�
 
 > ⚠ **Смена источника сбрасывает backup-домен:** теряются время, backup-регистры и другие настройки домена, и последующий `InitError` их не вернёт. Сброс также останавливает LSE — учитывайте других потребителей LSE/backup-домена. Это согласованная политика смены источника после перепрошивки.
 
-В обоих случаях старые события Alarm/WUT/Timestamp и их прерывания отключаются; нужные включите заново.
+После успешной настройки старые события Alarm/WUT/Timestamp отключены. Включите нужные заново. Несовместимый сохранённый формат отклоняется до изменения настроек событий.
 
 **Пределы ожидания** (через `System::WaitBits`):
 
@@ -521,7 +532,7 @@ LSI/LSE драйвер запускает сам и сохраняет зада�
 ```cpp
 if (status == SysInitStatus::InitOK) {
     SysStatus t = clock.SetTime({14, 25, 0});
-    SysStatus d = clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);   // 26 мая 2022
+    SysStatus d = clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday); // 26 мая 2022
 }
 ```
 
@@ -573,7 +584,7 @@ clock.DisableWakeUpTimer();
 | 100 | ck_spre (1 Гц календаря), 16-битный счётчик |
 | 110 | ck_spre, к счётчику добавляется 65536 |
 
-Коды 101/111 отклоняются.
+Коды 101/111 отклоняются. Для кода 011 (RTCCLK/2) счётчик должен быть не меньше 1.
 
 **`EnableWakeUpTimer()`:** отключает WUTE/WUTIE, ждёт WUTWF (≤ 1000 мс), записывает параметры, сбрасывает старые флаги, затем регистрирует и включает событие. При таймауте или ошибке регистрации таймер остаётся выключенным. Возвращает `SysStatus`.
 
@@ -627,7 +638,7 @@ clock.EnableTimestamp(DISABLE);
 - **Вывод RTC_TS** (обычно PC13), его наличие в корпусе и альтернативную маршрутизацию готовит приложение. Это не GPIO EXTI; внутренние события TAMP не настраиваются.
 - Для одного захвата используйте **либо** опрос, **либо** прерывание, не оба сразу.
 
-**Как читается захват:** TSTR/TSDR/TSSSR читаются **до** сброса TSF (сброс TSF удаляет аппаратный захват). Прерывание передаёт снимок в `OnTimestamp()`:
+**Как читается захват:** TSTR/TSDR/TSSSR читаются до сброса TSF. После сброса TSF драйвер проверяет TSOVF и сбрасывает его, если было переполнение. Прерывание передаёт снимок в `OnTimestamp()`:
 
 - ссылка действительна только во время вызова — скопируйте данные, если они нужны позже;
 - повторно читать регистры из callback не нужно.
@@ -650,16 +661,18 @@ clock.EnableTimestamp(DISABLE);
 | --- | --- |
 | G0 | `RTC_TAMP_IRQn`, внутренняя EXTI19 |
 | F4/F7 | `RTC_Alarm_IRQn`/EXTI17, `RTC_WKUP_IRQn`/EXTI22, `TAMP_STAMP_IRQn`/EXTI21 |
+| L0 | `RTC_IRQn` для всех событий. Alarm/EXTI17, WakeUp/EXTI20, Timestamp/EXTI19. |
+| G4 | `RTC_Alarm_IRQn`/EXTI17, `RTC_WKUP_IRQn`/EXTI20, `RTC_TAMP_LSECSS_IRQn`/EXTI19 |
 
-На F4/F7 дайте всем трём векторам RTC **одинаковый приоритет вытеснения** — они обслуживают один аппаратный блок и не должны прерывать друг друга.
+На F4/F7/G4 дайте всем трём векторам RTC **одинаковый приоритет вытеснения**, чтобы обработчики выполнялись последовательно.
 
 **Регистрация:**
 
 - Первое включение любого источника регистрирует объект (независимо от текущего состояния NVIC).
 - Реестр заполнен → `InitError` из `IRQ_en()` или `Error` из функции настройки события.
-- Включение следующих источников дубликатов не создаёт.
+- При включении других источников на общем векторе используется существующая регистрация. На L0 каждое новое событие открывает свою линию EXTI, даже если `RTC_IRQn` уже зарегистрирован.
 
-**Обработчик:** делает один снимок CR и флагов событий, обрабатывает только включённые источники и сбрасывает свои флаги **до** вызова callback (F4/F7: запись rc_w0 с сохранением остальных флагов, включая TAMP; G0: SCR). Ожиданий в нём нет.
+**Обработчик:** на F4/F7/L0 проверяет `CR` и флаги событий в `ISR`, на G0/G4 читает уже отфильтрованные флаги из `MISR`. Сбрасывает флаг события перед вызовом соответствующего callback. Для Timestamp дополнительно проверяет переполнение в исходном регистре статуса.
 
 **Правила:**
 
@@ -670,7 +683,7 @@ clock.EnableTimestamp(DISABLE);
 **`DeInit()`:**
 
 - выключает свои будильники, таймер пробуждения, timestamp и вывод калибровки;
-- удаляет только свои регистрации и сохраняет NVIC для оставшихся обработчиков (на F4/F7 EXTI21 остаётся включённой, если на TAMP_STAMP есть другие обработчики; TAMP на G0 использует отдельную внутреннюю EXTI21);
+- удаляет свои регистрации и сохраняет общую линию Timestamp EXTI для оставшихся обработчиков. На G0 TAMP использует отдельную внутреннюю EXTI21;
 - **сохраняет** календарь, источник, калибровку и backup-регистры;
 - после него можно снова вызвать `SetUp()`.
 
@@ -743,7 +756,7 @@ SysInitStatus status = clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255);
 ```cpp
 if (status == SysInitStatus::InitOK) {
     SysStatus t = clock.SetTime({14, 25, 0});
-    SysStatus d = clock.SetDate({22, 5, 26}, RTC_cl::WeekDay::Friday);
+    SysStatus d = clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
 }
 RTC_cl::RtcTime time;
 RTC_cl::RtcDate date;
@@ -788,7 +801,7 @@ clock.EnableTimestamp(DISABLE);
 
 ### WakeUp, будильники и timestamp через наследование
 
-Сначала вызывается System::Init; объект живёт всё время работы. Здесь используется номинальная LSI с делителями 127/249, WakeUp через две секунды и ежедневный будильник. Точность зависит от реального генератора. Для второго будильника применяется EnableAlarm_B с тем же AlarmConfig. OnTimestamp получает готовый снимок; нужные поля копируются, ссылка callback временная. EnableTimestamp настраивает RTC, но не физический TS-пин: его подготовьте отдельно. Для polling используйте IRQ_en(TS, DISABLE) и GetTimestamp. Калибровка и COE также не настраивают выходной пин. SetTime/SetDate ниже показывают явную установку календаря; при повторном старте уберите эти вызовы, если нужно сохранить время backup-домена.
+Сначала вызывается System::Init; объект живёт всё время работы. Здесь используется номинальная LSI, WakeUp через две секунды и ежедневный будильник. На L0 делители 124/295 рассчитаны на 37 кГц. На остальных семействах делители 127/249 рассчитаны на 32 кГц. Точность зависит от реального генератора. Для второго будильника применяется EnableAlarm_B с тем же AlarmConfig. OnTimestamp получает готовый снимок; нужные поля копируются, ссылка callback временная. EnableTimestamp настраивает RTC, но не физический TS-пин: его подготовьте отдельно. Для polling используйте IRQ_en(TS, DISABLE) и GetTimestamp. Калибровка и COE также не настраивают выходной пин. SetTime/SetDate ниже показывают явную установку календаря; при повторном старте уберите эти вызовы, если нужно сохранить время backup-домена.
 
 ```cpp
 #include "rtc.hpp"
@@ -806,7 +819,12 @@ protected:
 };
 Calendar clock;
 void Setup() {
-    if (clock.SetUp(RTC_cl::CLK_Source::LSI, 127, 249) != SysInitStatus::InitOK)
+#if defined(STM32L0)
+    constexpr uint32_t prediv_a = 124, prediv_s = 295;
+#else
+    constexpr uint32_t prediv_a = 127, prediv_s = 249;
+#endif
+    if (clock.SetUp(RTC_cl::CLK_Source::LSI, prediv_a, prediv_s) != SysInitStatus::InitOK)
         System::DebugTrap("RTC");
     if (clock.SetDate({1, 11, 26}, RTC_cl::WeekDay::Sunday) != SysStatus::OK ||
         clock.SetTime({12, 0, 0}) != SysStatus::OK ||
@@ -847,6 +865,8 @@ void ReadCoherent() {
 - [ST F4 HAL RTC: shadow, инициализация и API будильников](https://github.com/STMicroelectronics/stm32f4xx-hal-driver/blob/master/Src/stm32f4xx_hal_rtc.c)
 - [ST G0 HAL RTC ex: чтение timestamp до сброса TSF](https://github.com/STMicroelectronics/stm32g0xx-hal-driver/blob/master/Src/stm32g0xx_hal_rtc_ex.c)
 - [RM0390: WUCKSEL и MASKSS](https://www.st.com/resource/en/reference_manual/dm00135183.pdf)
+- [ST RM0376 — тактирование RTC и EXTI на L0](https://www.st.com/resource/en/reference_manual/DM00108281.pdf)
+- [ST RM0440 — RTC и EXTI на G4](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf)
 - [System.md](System.md)
 - [IRQ_Registry.md](IRQ_Registry.md)
 - [EXTI.md](EXTI.md)

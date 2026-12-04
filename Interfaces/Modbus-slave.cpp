@@ -81,14 +81,16 @@ SysStatus ModbusRTU_Slave::SendData(uint32_t len){
 	if (status != SysStatus::OK) {
 		rs_DE = 0;
 		tx_buffer_status = TxBuffStatus::OnFill; // Keep the prepared response for retry.
-	} else if (tx_buffer_status == TxBuffStatus::OnSend) {
-		// Send_DMA cleared stale TC before starting. Enable the wire-complete
-		// notification now; a very short response may already have reached TC.
-		USART::IRQ_en(USART::IRQ::TC, ENABLE);
 	}
 
 	return status;
 }; // SysStatus ModbusRTU_Slave::SendData(uint8_t* data, uint32_t len){
+
+void ModbusRTU_Slave::OnDmaTxComplete()
+{
+	// TC may already be set if the UART finished before the DMA IRQ ran.
+	USART::IRQ_en(USART::IRQ::TC, ENABLE);
+}
 
 void ModbusRTU_Slave::OnTC(){
 	USART::IRQ_en(USART::IRQ::TC, DISABLE); // Source only; registration remains.
@@ -101,7 +103,6 @@ void ModbusRTU_Slave::OnError(uint32_t errors)
 {
 	// RX errors must not release DE during an independent response transmission.
 	if (errors & static_cast<uint32_t>(USART::Error::DmaTx)) {
-		USART::IRQ_en(USART::IRQ::TC, DISABLE);
 		rs_DE = 0;
 		tx_buffer_status = TxBuffStatus::Free;
 	}

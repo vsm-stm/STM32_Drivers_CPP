@@ -45,13 +45,14 @@ private:
 #endif
 	uint8_t tx_buffer[256]{};
 	volatile TxBuffStatus tx_buffer_status = TxBuffStatus::Free;
+	void OnDmaTxComplete() override;
 	void OnTC() override;
 	void OnError(uint32_t errors) override;
 
 public:
 	using FrameFormat = USART::FrameFormat;
 	using Instance = USART::Instance;
-	// USART owns DMA. F4/F7: named Req; G0: physical channel, request selected by USART.
+	// USART owns DMA. F4/F7/L0 use named routes; G0/G4 use physical channel addresses.
 	// Both directions are mandatory; constinit rejects missing/invalid DMA.
 	constexpr ModbusRTU_Slave(const USART::Instance& instance, uint32_t baudrate,
 					PIN pin_tx, PIN pin_rx, PIN pin_de,
@@ -59,7 +60,7 @@ public:
 		USART(instance, baudrate, pin_tx, pin_rx, tx_req, rx_req),
 		rs_DE(pin_de)
 	{
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 		if (!tx_req) STM32_CONFIG_ERROR("Modbus: TX DMA is required");
 		if (!rx_req) STM32_CONFIG_ERROR("Modbus: RX DMA is required");
 #else

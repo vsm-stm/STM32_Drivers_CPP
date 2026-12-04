@@ -10,18 +10,37 @@
  */
 #include "uart.hpp"
 
-// OVER8=0: 16-bit BRR, USARTDIV >= 16. G0 PRESC is /1.
-static uint32_t BaudRegister(uint32_t clock, uint32_t baud)
+uint32_t USART::UsartBaudRegister(uint32_t clock, uint32_t baud)
 {
-	if (!baud || baud > clock / 16U) return 0;
+	// OVER8=0: 16-bit BRR. PRESC, where available, is /1.
+	if (!baud || baud > clock / 16U) return 0U;
 	const uint32_t brr = (clock + baud / 2U) / baud;
-	constexpr uint32_t max_brr = 0xFFFFU;
-	return brr >= 16U && brr <= max_brr ? brr : 0;
+	return brr >= 16U && brr <= 0xFFFFU ? brr : 0U;
+}
+
+#if defined(LPUART1_BASE) || defined(LPUART2_BASE)
+uint32_t USART::LpuartBaudRegister(uint32_t clock, uint32_t baud)
+{
+	// LPUART uses a 20-bit BRR with eight fractional bits.
+	if (!baud || baud > clock / 3U) return 0U;
+	const uint64_t brr = (uint64_t{clock} * 256U + baud / 2U) / baud;
+	return brr >= 0x300U && brr <= 0xFFFFFU ? static_cast<uint32_t>(brr) : 0U;
+}
+#endif
+
+uint32_t USART::BaudRegister(uint32_t baud) const
+{
+	const uint32_t clock = KernelClock(_instance);
+#if defined(LPUART1_BASE) || defined(LPUART2_BASE)
+	return _instance.baud_register(clock, baud);
+#else
+	return UsartBaudRegister(clock, baud);
+#endif
 }
 
 uint32_t USART::KernelClock(const Instance& info) const
 {
-#if defined(STM32F7) || defined(STM32G0)
+#if !defined(STM32F4)
 	if (!info.clock_select && _clock_source != ClockSource::PCLK) return 0;
 	switch (_clock_source) {
 	case ClockSource::PCLK: return *info.bus_clk;
@@ -33,16 +52,25 @@ uint32_t USART::KernelClock(const Instance& info) const
 	}
 	case ClockSource::HSI: {
 		const uint32_t cr = RCC->CR;
-#if defined(STM32G0)
-		const uint32_t enabled = RCC_CR_HSION | RCC_CR_HSIKERON;
+#if defined(RCC_CR_HSIKERON)
+		constexpr uint32_t enabled = RCC_CR_HSION | RCC_CR_HSIKERON;
 #else
-		const uint32_t enabled = RCC_CR_HSION;
+		constexpr uint32_t enabled = RCC_CR_HSION;
 #endif
-		return (cr & enabled) && (cr & RCC_CR_HSIRDY) ? HSI_Clock : 0;
+		if (!(cr & enabled) || !(cr & RCC_CR_HSIRDY)) return 0U;
+#if defined(STM32L0)
+		if (cr & RCC_CR_HSIDIVF) return HSI_Clock / 4U;
+#endif
+		return HSI_Clock;
 	}
 	case ClockSource::LSE:
+#if defined(STM32L0)
+		return (RCC->CSR & (RCC_CSR_LSEON | RCC_CSR_LSERDY))
+			== (RCC_CSR_LSEON | RCC_CSR_LSERDY) ? RCCDefs::LSE_HZ : 0U;
+#else
 		return (RCC->BDCR & (RCC_BDCR_LSEON | RCC_BDCR_LSERDY))
-			== (RCC_BDCR_LSEON | RCC_BDCR_LSERDY) ? RCCDefs::LSE_HZ : 0;
+			== (RCC_BDCR_LSEON | RCC_BDCR_LSERDY) ? RCCDefs::LSE_HZ : 0U;
+#endif
 	default: return 0;
 	}
 #else
@@ -52,31 +80,23 @@ uint32_t USART::KernelClock(const Instance& info) const
 
 // Select the kernel clock and program BRR with UE=0. Register the object once even if another
 // peripheral already enabled the shared NVIC line. FIFO support is per instance.
-SysInitStatus USART::SetUp(FIFO fifo, FIFO_TH fifo_th_tx, FIFO_TH fifo_th_rx, FrameFormat format)
+SysInitStatus USART::ApplySettings(uint32_t cr1, uint32_t cr2, uint32_t cr3)
 {
 	if (USARTx) return SysInitStatus::InitError;
-	if (format != FrameFormat::N8_1 && format != FrameFormat::E8_1
-		&& format != FrameFormat::O8_1 && format != FrameFormat::N8_2)
-		return SysInitStatus::InitError;
-	const uint32_t brr = BaudRegister(KernelClock(_instance), BaudRate);
-	if (!brr) return SysInitStatus::InitError;
-#if defined(STM32G0)
-	if ((fifo != FIFO::NO && fifo != FIFO::EN)
-		|| static_cast<uint32_t>(fifo_th_tx) > static_cast<uint32_t>(FIFO_TH::all)
-		|| static_cast<uint32_t>(fifo_th_rx) > static_cast<uint32_t>(FIFO_TH::all)
-		|| (fifo == FIFO::EN && !IS_UART_FIFO_INSTANCE(reinterpret_cast<USART_TypeDef*>(_instance.periph)))
-		|| (fifo == FIFO::NO && (fifo_th_tx != FIFO_TH::NO || fifo_th_rx != FIFO_TH::NO)))
+#if defined(USART_CR1_FIFOEN)
+	if ((cr1 & USART_CR1_FIFOEN) && !IS_UART_FIFO_INSTANCE(reinterpret_cast<USART_TypeDef*>(_instance.periph)))
 		return SysInitStatus::InitError;
 #endif
+	const uint32_t brr = BaudRegister(BaudRate);
+	if (!brr) return SysInitStatus::InitError;
 
 	USARTx = reinterpret_cast<USART_TypeDef*>(_instance.periph);
 	UART_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
 	(void)*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg);
 	USARTx->CR1 = 0; // BRR and FIFO configuration require UE=0.
-#if defined(STM32F7) || defined(STM32G0)
+#if !defined(STM32F4)
 	if (_instance.clock_select) {
-		// Locate this instance's two-bit USARTxSEL field; the mask is nonzero here.
-		const uint32_t selection = static_cast<uint32_t>(_clock_source) << __builtin_ctz(_instance.clock_select);
+		const uint32_t selection = static_cast<uint32_t>(_clock_source) << _instance.clock_select_pos;
 #if defined(STM32F7)
 		UART_MODIFY_REG(RCC->DCKCFGR2, _instance.clock_select, selection);
 #else
@@ -84,31 +104,21 @@ SysInitStatus USART::SetUp(FIFO fifo, FIFO_TH fifo_th_tx, FIFO_TH fifo_th_rx, Fr
 #endif
 	}
 #endif
-#if defined(STM32G0)
+#if defined(USART_PRESC_PRESCALER)
 	USARTx->PRESC = 0;
 #endif
 	USARTx->BRR = brr;
-	USARTx->CR2 = format == FrameFormat::N8_2 ? USART_CR2_STOP_1 : 0u;
-	uint32_t cr1 = static_cast<uint32_t>(fifo);
-	if (format == FrameFormat::E8_1 || format == FrameFormat::O8_1) {
-#if defined(USART_CR1_M0)
-		cr1 |= USART_CR1_M0 | USART_CR1_PCE;
-#else
-		cr1 |= USART_CR1_M | USART_CR1_PCE;
-#endif
-		if (format == FrameFormat::O8_1) cr1 |= USART_CR1_PS;
-	}
-	USARTx->CR1 = cr1;
-	USARTx->CR3 = (static_cast<uint32_t>(fifo_th_tx) << FIFO_TH_TX_Pos)
-		| (static_cast<uint32_t>(fifo_th_rx) << FIFO_TH_RX_Pos);
+	USARTx->CR2 = cr2;
+	USARTx->CR3 = cr3;
 	if (_TX.IsValid()) {
 		_TX.SetUp(PIN::TYPE::AF_PushPull);
-		UART_SET_BIT(USARTx->CR1, USART_CR1_TE);
+		cr1 |= USART_CR1_TE;
 	}
 	if (_RX.IsValid()) {
 		_RX.SetUp(PIN::TYPE::AF_PushPull);
-		UART_SET_BIT(USARTx->CR1, USART_CR1_RE);
+		cr1 |= USART_CR1_RE;
 	}
+	USARTx->CR1 = cr1;
 #if defined(STM32F4)
 	(void)USARTx->SR;
 	(void)USARTx->DR;
@@ -136,7 +146,7 @@ SysInitStatus USART::SetUp(FIFO fifo, FIFO_TH fifo_th_tx, FIFO_TH fifo_th_rx, Fr
 	}
 	rx_status = SysStatus::OK;
 	tx_status = SysStatus::OK;
-	UART_SET_BIT(USARTx->CR1, USART_CR1_UE);
+	USARTx->CR1 = cr1 | USART_CR1_UE;
 	NVIC_EnableIRQ(_instance.irq);
 	return SysInitStatus::InitOK;
 }
@@ -147,7 +157,7 @@ SysStatus USART::SetBaud(uint32_t baud)
 	// Caller ensures physical completion via TC; these are software transfer states.
 	if (tx_status == SysStatus::Busy || rx_status == SysStatus::Busy)
 		return SysStatus::Busy;
-	const uint32_t brr = BaudRegister(KernelClock(_instance), baud);
+	const uint32_t brr = BaudRegister(baud);
 	if (!brr) return SysStatus::Error;
 	const uint32_t ue = USARTx->CR1 & USART_CR1_UE;
 	UART_CLEAR_BIT(USARTx->CR1, USART_CR1_UE);
@@ -227,7 +237,7 @@ SysStatus USART::Send_IRQ(uint8_t* data, uint32_t len)
 #endif
 	tx_status = SysStatus::Busy;
 	__DMB(); // Publish the descriptor before enabling its interrupt source.
-#if defined(STM32G0)
+#if defined(USART_CR1_FIFOEN)
 	if (USARTx->CR1 & USART_CR1_FIFOEN) IRQ_en(IRQ::TXFIFO, ENABLE);
 	else
 #endif
@@ -245,7 +255,7 @@ SysStatus USART::Receive_IRQ(uint8_t* data, uint32_t len)
 	__DMB();
 	uint32_t cr1_rx = USART_CR1_PEIE | USART_CR1_IDLEIE;
 	uint32_t cr3_rx = USART_CR3_EIE;
-#if defined(STM32G0)
+#if defined(USART_CR1_FIFOEN)
 	if (USARTx->CR1 & USART_CR1_FIFOEN) cr3_rx |= USART_CR3_RXFTIE;
 	else
 #endif
@@ -260,7 +270,7 @@ SysStatus USART::Send_DMA(uint8_t* data, uint32_t len)
 	const SysStatus state = tx_status;
 	if (state == SysStatus::NotInit || state == SysStatus::Busy) return state;
 	if (!_dma_tx.HasSelection() || !data || !len || len > UINT16_MAX) return SysStatus::Error;
-	_dma_tx.PrepareTransfer(reinterpret_cast<uint32_t>(data), len, ENABLE, DMA_ERROR_IRQ_MASK);
+	_dma_tx.PrepareTransfer(reinterpret_cast<uint32_t>(data), len, ENABLE, DMA_TRANSFER_IRQ_MASK);
 #if defined(STM32F7)
 	if (_cache_policy == System::CachePolicy::Cacheable) System::CacheClean(data, len);
 #endif
@@ -280,7 +290,7 @@ SysStatus USART::Receive_DMA(uint8_t* data, uint32_t len)
 	const SysStatus state = rx_status;
 	if (state == SysStatus::NotInit || state == SysStatus::Busy) return state;
 	if (!_dma_rx.HasSelection() || !data || !len || len > UINT16_MAX) return SysStatus::Error;
-	_dma_rx.PrepareTransfer(reinterpret_cast<uint32_t>(data), len, ENABLE, DMA_ERROR_IRQ_MASK);
+	_dma_rx.PrepareTransfer(reinterpret_cast<uint32_t>(data), len, ENABLE, DMA_TRANSFER_IRQ_MASK);
 	PrepareRx(data, len);
 #if defined(STM32F7)
 	if (_cache_policy == System::CachePolicy::Cacheable) System::CacheCleanInvalidate(data, len);
@@ -292,57 +302,45 @@ SysStatus USART::Receive_DMA(uint8_t* data, uint32_t len)
 	return SysStatus::OK;
 }
 
-// Acquire internally stored DMA and register each direction once.
-// Rollback releases only resources successfully acquired by this SetUp().
+// Acquire and register one direction. Leave the shared vector in its
+// original state until both directions have been acquired.
+static bool AcquireUartDma(DMA_Sx& dma, IIRQHandler& handler,
+	DMA_Sx::DIR direction, volatile uint32_t& data_reg)
+{
+	if (!dma.HasSelection()) return true;
+	DMA_Sx::StreamSettings cfg;
+	cfg.direction = direction;
+	cfg.minc = true;
+	cfg.per_address = reinterpret_cast<uint32_t>(&data_reg);
+	if (dma.SetUp(cfg) != SysInitStatus::InitOK) return false;
+
+	const IRQn_Type irq = dma.GetIRQn();
+	const bool enabled = NVIC_GetEnableIRQ(irq) != 0;
+	NVIC_DisableIRQ(irq);
+	const bool ok = IRQ_Registry::Register(irq, &handler) == SysInitStatus::InitOK;
+	if (enabled) NVIC_EnableIRQ(irq);
+	if (!ok) dma.Release();
+	return ok;
+}
+
 SysInitStatus USART::SetUpDMA()
 {
-	DMA_Sx* const tx = _dma_tx.HasSelection() ? &_dma_tx : nullptr;
-	DMA_Sx* const rx = _dma_rx.HasSelection() ? &_dma_rx : nullptr;
-	if (!tx && !rx) return SysInitStatus::InitOK;
-	// Route ownership/direction was checked by the constructor.
-
-	DMA_Sx::StreamSettings cfg;
-	cfg.data_size = DMA_Sx::SIZE::Byte;
-	cfg.minc = true;
-	if (tx) {
-		cfg.direction = DMA_Sx::DIR::To_Per;
-		cfg.per_address = reinterpret_cast<uint32_t>(&TXD());
-		if (tx->SetUp(cfg) != SysInitStatus::InitOK) return SysInitStatus::InitError;
-	}
-	if (rx) {
-		cfg.direction = DMA_Sx::DIR::From_Per;
-		cfg.per_address = reinterpret_cast<uint32_t>(&RXD());
-		if (rx->SetUp(cfg) != SysInitStatus::InitOK) {
-			if (tx) tx->Release(); // Only the resource successfully acquired above.
-			return SysInitStatus::InitError;
+	if (!AcquireUartDma(_dma_tx, _dma_tx_irq, DMA_Sx::DIR::To_Per, TXD()))
+		return SysInitStatus::InitError;
+	if (!AcquireUartDma(_dma_rx, _dma_rx_irq, DMA_Sx::DIR::From_Per, RXD())) {
+		if (_dma_tx.HasSelection()) {
+			const IRQn_Type irq = _dma_tx.GetIRQn();
+			const bool enabled = NVIC_GetEnableIRQ(irq) != 0;
+			NVIC_DisableIRQ(irq);
+			IRQ_Registry::Unregister(irq, &_dma_tx_irq);
+			if (enabled) NVIC_EnableIRQ(irq);
+			_dma_tx.Release();
 		}
+		return SysInitStatus::InitError;
 	}
-
-	const IRQn_Type no_irq = static_cast<IRQn_Type>(-1);
-	const IRQn_Type irqs[2] = { tx ? tx->GetIRQn() : no_irq, rx ? rx->GetIRQn() : no_irq };
-	IIRQHandler* const handlers[2] = { &_dma_tx_irq, &_dma_rx_irq };
-	bool enabled[2]{};
-	for (unsigned i = 0; i < 2; ++i) {
-		if (irqs[i] == no_irq) continue;
-		enabled[i] = NVIC_GetEnableIRQ(irqs[i]) != 0;
-		NVIC_DisableIRQ(irqs[i]);
-		if (IRQ_Registry::Register(irqs[i], handlers[i]) != SysInitStatus::InitOK) {
-			if (enabled[i]) NVIC_EnableIRQ(irqs[i]);
-			for (unsigned j = 0; j < i; ++j) {
-				if (irqs[j] == no_irq) continue;
-				IRQ_Registry::Unregister(irqs[j], handlers[j]);
-				if (enabled[j]) NVIC_EnableIRQ(irqs[j]);
-			}
-			if (tx) tx->Release();
-			if (rx) rx->Release();
-			return SysInitStatus::InitError;
-		}
-	}
-	DMA_Sx* channels[2] = { tx, rx };
-	for (DMA_Sx* dma : channels) {
-		if (!dma) continue;
-		dma->Enable_IRQ(static_cast<DMA_Sx::IRQ>(static_cast<uint32_t>(DMA_Sx::IRQ::TC) | DMA_ERROR_IRQ_MASK));
-	}
+	// PrepareTransfer enables the DMA interrupt sources when the buffer is armed.
+	if (_dma_tx.HasSelection()) NVIC_EnableIRQ(_dma_tx.GetIRQn());
+	if (_dma_rx.HasSelection()) NVIC_EnableIRQ(_dma_rx.GetIRQn());
 	return SysInitStatus::InitOK;
 }
 
@@ -353,23 +351,17 @@ void USART::HandleIRQ()
 	const uint32_t sr = Status_reg();
 	const uint32_t cr1 = USARTx->CR1;
 	const uint32_t cr3 = USARTx->CR3;
-	if (rx_status == SysStatus::Busy) {
+	if ((sr & UART_ERRORS) && rx_status == SysStatus::Busy) {
 		const uint32_t enabled_errors = ((cr1 & USART_CR1_PEIE) ? static_cast<uint32_t>(Error::Parity) : 0U)
 			| ((cr3 & USART_CR3_EIE) ? (UART_ERRORS & ~static_cast<uint32_t>(Error::Parity)) : 0U);
 		const uint32_t errors = sr & enabled_errors;
 		if (errors) {
-			if ((cr3 & USART_CR3_DMAR) || _rx_dma_idle) {
-				_rx_errors = _rx_errors | errors;
-				if (!_rx_dma_idle) {
-					StopRx();
-					_rx_dma_idle = true;
-					_dma_rx.RequestStop();
-				}
-#if defined(STM32G0)
-				if (_dma_rx.GetIRQFlags() & DMA_Sx::FLAG_ERRORS)
-					_rx_errors = _rx_errors | static_cast<uint32_t>(Error::DmaRx);
-				FinishRxDMA(); // Error packets are discarded; never notify IDLE.
+			if ((cr3 & USART_CR3_DMAR)
+#if defined(STM32F4) || defined(STM32F7)
+				|| _rx_dma_idle
 #endif
+			) {
+				StopRxDMA(cr1, cr3, errors);
 			} else {
 				StopRx();
 #if defined(STM32F4)
@@ -383,18 +375,21 @@ void USART::HandleIRQ()
 		}
 	}
 
-	bool rx_irq = (cr1 & CR1_RXNEIE) && (sr & ISR_RXNE);
-	bool tx_irq = (cr1 & CR1_TXEIE) && (sr & ISR_TXE);
-	const bool idle_irq = (sr & ISR_IDLE) && (cr1 & USART_CR1_IDLEIE);
-#if defined(STM32G0)
+	static_assert(CR1_RXNEIE == ISR_RXNE && CR1_TXEIE == ISR_TXE && USART_CR1_IDLEIE == ISR_IDLE);
+	const uint32_t events = sr & cr1;
+	bool rx_irq = (events & ISR_RXNE) != 0U;
+	bool tx_irq = (events & ISR_TXE) != 0U;
+	const bool idle_irq = (events & ISR_IDLE) != 0U;
+#if defined(USART_CR1_FIFOEN)
 	rx_irq = rx_irq || ((cr3 & USART_CR3_RXFTIE) && (sr & ISR_RXFT));
 	tx_irq = tx_irq || ((cr3 & USART_CR3_TXFTIE) && (sr & ISR_TXFT));
 #endif
 	// IDLE has its own bounded tail read. CPU must not consume DMA-owned RDR.
 	if (rx_irq && !idle_irq && rx_status == SysStatus::Busy && !(cr3 & USART_CR3_DMAR)) {
-#if defined(STM32G0)
+#if defined(USART_CR1_FIFOEN)
 		uint32_t rx_sr = sr;
-		for (uint32_t n = FifoDepth(); n && rx_data.size && (rx_sr & ISR_RXNE); --n) {
+		const uint32_t depth = (cr1 & USART_CR1_FIFOEN) ? FIFO_CAPACITY : 1U;
+		for (uint32_t n = depth; n && rx_data.size && (rx_sr & ISR_RXNE); --n) {
 			OnRxByte(static_cast<uint8_t>(RXD()));
 			if (n > 1U && rx_data.size) rx_sr = Status_reg();
 		}
@@ -408,17 +403,12 @@ void USART::HandleIRQ()
 	}
 	if (idle_irq) {
 		if (rx_status == SysStatus::Busy) {
-			StopRx();
 			if (cr3 & USART_CR3_DMAR) {
-				_rx_dma_idle = true;
-				_dma_rx.RequestStop();
-#if defined(STM32G0)
-				// Last request must already be serviced; G0 has no software-stop TC.
-				if (_dma_rx.GetIRQFlags() & DMA_Sx::FLAG_ERRORS)
-					_rx_errors = static_cast<uint32_t>(Error::DmaRx);
-				if (FinishRxDMA()) OnIdle();
-#endif
-			} else if (FinishRxIRQ()) OnIdle();
+				StopRxDMA(cr1, cr3, 0);
+			} else {
+				StopRx();
+				if (FinishRxIRQ()) OnIdle();
+			}
 		} else {
 #if defined(STM32F4)
 			(void)USARTx->DR; // Entry SR plus DR clears an inactive IDLE.
@@ -461,8 +451,8 @@ void USART::HandleDmaTxIRQ()
 	}
 	if (!(flags & DMA_Sx::FLAG_TC)) return;
 	DMA_en(DISABLE, DMA::TX);
-#if defined(STM32G0)
-	_dma_tx.RequestStop(); // G0 needs EN cleared after normal completion.
+#if !defined(STM32F4) && !defined(STM32F7)
+	_dma_tx.RequestStop(); // Clear channel EN after normal completion.
 #endif
 	_dma_tx.ClearFlags();
 	__DMB();
@@ -475,6 +465,7 @@ void USART::HandleDmaRxIRQ()
 	if (rx_status != SysStatus::Busy) return;
 	const uint32_t flags = _dma_rx.GetIRQFlags();
 	const uint32_t errors = flags & DMA_Sx::FLAG_ERRORS;
+#if defined(STM32F4) || defined(STM32F7)
 	if (errors) {
 		_rx_errors = _rx_errors | static_cast<uint32_t>(Error::DmaRx);
 		_dma_rx.Disable_IRQ(static_cast<DMA_Sx::IRQ>(DMA_ERROR_IRQ_MASK));
@@ -483,40 +474,45 @@ void USART::HandleDmaRxIRQ()
 			_rx_dma_idle = true;
 			_dma_rx.RequestStop();
 		}
-#if defined(STM32F4) || defined(STM32F7)
 		if (!(flags & DMA_Sx::FLAG_TC)
 			&& !((errors & DMA_LISR_TEIF0) && !_dma_rx.IsEnabled())) return;
-#endif
 	} else if (!(flags & DMA_Sx::FLAG_TC)) return;
 
 	const bool idle = _rx_dma_idle;
-	if (!idle) {
-		StopRx(); // Capacity completion has not gone through USART IDLE.
-#if defined(STM32G0)
-		_dma_rx.RequestStop();
-#endif
-	}
-	if (FinishRxDMA()) {
+	if (!idle) StopRx(); // Capacity completion has not gone through USART IDLE.
+	if (FinishRxDMA(idle, _rx_errors)) {
 		if (idle) OnIdle();
 		else OnDmaRxComplete();
 	}
+#else
+	if (!errors && !(flags & DMA_Sx::FLAG_TC)) return;
+	if (errors) _dma_rx.Disable_IRQ(static_cast<DMA_Sx::IRQ>(DMA_ERROR_IRQ_MASK));
+	StopRx();
+	_dma_rx.RequestStop();
+	if (FinishRxDMA(false, errors ? static_cast<uint32_t>(Error::DmaRx) : 0U))
+		OnDmaRxComplete();
+#endif
 }
 
 void USART::OnTxEmpty()
 {
-#if defined(STM32G0)
-	for (uint32_t n = FifoDepth(); n && tx_data.size && (Status_reg() & ISR_TXE); --n) {
-		TXD() = *tx_data.data_ptr++;
-		--tx_data.size;
+#if defined(USART_CR1_FIFOEN)
+	if (tx_data.size) {
+		uint32_t remaining = FifoDepth();
+		// HandleIRQ already found room for the first byte (TXFNF or TXFT).
+		do {
+			TXD() = *tx_data.data_ptr++;
+			--tx_data.size;
+		} while (--remaining && tx_data.size && (Status_reg() & ISR_TXE));
 	}
 #else
-	// HandleIRQ already confirmed TXE; F4/F7 have one transmit data register.
+	// HandleIRQ already confirmed TXE.
 	TXD() = *tx_data.data_ptr++;
 	--tx_data.size;
 #endif
 	if (!tx_data.size) {
 		UART_CLEAR_BIT(USARTx->CR1, CR1_TXEIE);
-#if defined(STM32G0)
+#if defined(USART_CR1_FIFOEN)
 		UART_CLEAR_BIT(USARTx->CR3, CR3_TX_IRQ);
 #endif
 		tx_status = SysStatus::OK;
@@ -569,26 +565,52 @@ bool USART::FinishRxIRQ()
 	return FinishRx(errors);
 }
 
-// Only called after DMA completion/confirmed F4/F7 stop, or the agreed G0 stop.
-// No mode detection or repeat UART/DMA shutdown belongs to this handover.
-bool USART::FinishRxDMA()
+// IDLE and UART RX errors reuse the entry snapshot. No callback can change
+// these registers between the snapshot and stopping RX on either path.
+void USART::StopRxDMA([[maybe_unused]] uint32_t cr1, [[maybe_unused]] uint32_t cr3, uint32_t errors)
+{
+#if defined(STM32F4) || defined(STM32F7)
+	if (errors) {
+		_rx_errors = _rx_errors | errors;
+		if (_rx_dma_idle) return;
+	}
+#endif
+#if UART_USE_ATOMIC
+	StopRx();
+#else
+	USARTx->CR1 = cr1 & ~CR1_RX_IRQ;
+	USARTx->CR3 = cr3 & ~(CR3_RX_IRQ | USART_CR3_DMAR);
+#endif
+#if defined(STM32F4) || defined(STM32F7)
+	_rx_dma_idle = true;
+#endif
+	_dma_rx.RequestStop();
+#if !defined(STM32F4) && !defined(STM32F7)
+	// IDLE must follow the last DMA request; channel DMA has no stop TC.
+	if (_dma_rx.GetIRQFlags() & DMA_Sx::FLAG_ERRORS)
+		errors |= static_cast<uint32_t>(Error::DmaRx);
+	if (FinishRxDMA(true, errors)) OnIdle();
+#endif
+}
+
+// Called after DMA completion, confirmed stream stop or channel stop on IDLE.
+bool USART::FinishRxDMA(bool idle, uint32_t errors)
 {
 	__DMB();
-	uint32_t errors = _rx_errors;
-#if defined(STM32G0)
+#if !defined(STM32F4) && !defined(STM32F7)
 	uint32_t sr = Status_reg();
 	errors |= sr & UART_ERRORS; // An error packet must not use an abort count.
 #endif
 	uint32_t count = 0;
 	if (!errors) {
-		count = _rx_dma_idle ? rx_data.size - _dma_rx.GetCount() : rx_data.size;
+		count = idle ? rx_data.size - _dma_rx.GetCount() : rx_data.size;
 #if defined(STM32F7)
 		if (_cache_policy == System::CachePolicy::Cacheable)
 			System::CacheInvalidate(rx_data.data_ptr, count); // Before CPU tail stores.
 #endif
 	}
 	_dma_rx.ClearFlags();
-#if !defined(STM32G0)
+#if defined(STM32F4) || defined(STM32F7)
 	uint32_t sr = Status_reg(); // Fresh status after DMA/cache ownership handover.
 	errors |= sr & UART_ERRORS;
 #endif
@@ -600,16 +622,21 @@ bool USART::FinishRxDMA()
 	}
 #else
 	ClearFlags(ISR_FLAGS::IDLE);
-	for (uint32_t n = FifoDepth(); n && count < rx_data.size && !errors && (sr & ISR_RXNE); --n) {
-		rx_data.data_ptr[count++] = static_cast<uint8_t>(RXD());
-		sr = Status_reg();
-		errors |= sr & UART_ERRORS;
+	if (count < rx_data.size && !errors && (sr & ISR_RXNE)) {
+		uint32_t remaining = FifoDepth();
+		do {
+			rx_data.data_ptr[count++] = static_cast<uint8_t>(RXD());
+			sr = Status_reg();
+			errors |= sr & UART_ERRORS;
+		} while (--remaining && count < rx_data.size && !errors && (sr & ISR_RXNE));
 	}
 	if (errors) USARTx->ICR = errors;
 #endif
 	if (!errors) data_received_count = count;
+#if defined(STM32F4) || defined(STM32F7)
 	_rx_dma_idle = false;
 	_rx_errors = 0;
+#endif
 	return FinishRx(errors);
 }
 
@@ -661,8 +688,10 @@ void USART::DeInit()
 	rx_data = {};
 	ClearDataReceivedFlag();
 	data_overflow_count = 0;
+#if defined(STM32F4) || defined(STM32F7)
 	_rx_dma_idle = false;
 	_rx_errors = 0;
+#endif
 	tx_status = SysStatus::NotInit;
 	rx_status = SysStatus::NotInit;
 	USARTx = nullptr;

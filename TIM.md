@@ -39,7 +39,7 @@
 
 ## 2. Constant Initialization and Constructor Diagnostics
 
-Declare the object at file scope with `constinit` (or as `static constinit` inside a function). Arguments: `TIM::_N::instance`, up to four `{pin, dma}` channel bindings, and optionally a second `TIM*`. DMA is a named `_N::DMA::...` route on F4/F7 or a physical `DMAx_Channely_BASE` on G0 (the timer supplies the request ID).
+Declare the object at file scope with `constinit` (or as `static constinit` inside a function). Arguments: `TIM::_N::instance`, up to four `{pin, dma}` channel bindings, and optionally a second `TIM*`. DMA is a named `_N::DMA::...` route on F4/F7/L0 or a physical `DMAx_Channely_BASE` on G0/G4 (the timer supplies the request ID).
 
 What happens with a wrong argument (e.g. a pin of TIM2 on TIM3, or the same channel twice):
 
@@ -82,6 +82,7 @@ constinit TIM generator(TIM::_3::instance, {TIM::_3::CH1::PA6}, {TIM::_3::CH2::P
 
 - There are no per-channel objects, no `GetOutput()` handles and no `AttachDMA()`.
 - Each channel's role is set once by its setup function; a second setup of the same channel is rejected (even with a null callback).
+- A second object for the same hardware TIM cannot acquire it before the first object's `DeInit()`.
 - `DeInit()` clears roles and acquired resources but keeps constructor bindings.
 - TIM owns all four DMA objects; keep the TIM alive. The destructor does no teardown.
 - Configuration and registry changes belong to `main`, never to callbacks.
@@ -123,6 +124,23 @@ Results are rounded down, so the actual frequency can differ — read `GetCounte
 void Tick();
 constinit TIM tick(TIM::_3::instance);
 if (tick.SetUp(1000, &Tick) == SysInitStatus::InitOK) tick.Start();   // 1 kHz Update IRQ
+```
+
+
+### Change frequency
+
+`SetFreq(hz)` writes PSC using the current ARR and the same divider rounding as `SetUp()`. PWM duty and pulse shape keep their CCR values. In quadrature, `hz` is the number of complete A/B cycles per second. These modes return `Busy` while running. Encoder and external-counter modes return `Error`.
+
+The [STEP mode](#stepdir-with-live-speed-changes) accepts frequency changes while running and updates both PSC and ARR.
+
+The divider takes effect at the next Update. `RunPulses()` and `GenPulse()` already load it before the first pulse. A normal PWM `Start()` can complete one period with the previous divider. Before the Update, `GetCounterClock()` reports the programmed divider.
+
+```cpp
+// From main after the previous hardware burst has stopped.
+if (timer.SetFreq(4000) == SysStatus::OK) {
+    const auto status = timer.RunPulses(100);
+    // Check status.
+}
 ```
 
 ---
@@ -218,13 +236,13 @@ if (sampling.SetUp(1000) == SysInitStatus::InitOK) {
 - A direct CCx event needs no TRGO: set up a compare and select that source in the ADC.
 - The ADC (not TIM) holds the EXTSEL tables. The ADC constructor takes `TIM*` and the source.
 - Configure TIM before the ADC `SetUp()`. ADC `Start()` arms capture first, then starts this timer; ADC stop/error stops it.
-- There is no separate `TIM_TriggerGenerator`. See [ADC.md](ADC.md).
+- See the ADC examples for [L0 with TIM2 TRGO](ADC.md#stm32l072-with-tim2-trgo) and [G4 with TIM3 CC1](ADC.md#stm32g474-with-tim3-cc1-and-circular-dma).
 
 ---
 
 ## 8. Independent PWM DMA
 
-**DMA buffer policy.** The last constructor argument is `System::CachePolicy`, fixed for the object. `Cacheable` is the default and accepts any valid DMA buffer, including non-cacheable memory; the F7 driver performs its normal cache operations without detecting the memory region. `NonCacheable` skips every cache call for all TIM DMA channels. The application must then place **every** buffer used by that object entirely in DTCM or non-cacheable MPU memory; a cacheable buffer in this mode is a caller error. The policy does not place buffers or configure MPU. F4/G0 perform no cache operations with either value. DMA completion and buffer ownership requirements remain unchanged.
+**DMA buffer policy.** The last constructor argument is `System::CachePolicy`, fixed for the object. `Cacheable` is the default and accepts any valid DMA buffer, including non-cacheable memory; the F7 driver performs its normal cache operations without detecting the memory region. `NonCacheable` skips every cache call for all TIM DMA channels. The application must then place **every** buffer used by that object entirely in DTCM or non-cacheable MPU memory; a cacheable buffer in this mode is a caller error. The policy does not place buffers or configure MPU. F4/G0/L0/G4 perform no cache operations with either value. DMA completion and buffer ownership requirements remain unchanged.
 
 F7 example (supply only non-cacheable buffers to this object):
 
@@ -254,7 +272,7 @@ constexpr TIM::DMAReq dma2 = TIM::_1::DMA::CH2_DMA2_Stream2;
 constinit TIM waveform(TIM::_1::instance, {TIM::_1::CH1::PA8, dma1}, {TIM::_1::CH2::PA9, dma2});
 ```
 
-G0 — physical channels:
+G0/G4 — physical channels:
 
 ```cpp
 constexpr TIM::DMAReq dma1 = DMA1_Channel2_BASE;
@@ -277,7 +295,7 @@ constinit TIM waveform(TIM::_1::instance, {TIM::_1::CH1::PA8, dma1}, {TIM::_1::C
 
 - Length 1…65535 elements; a mismatched overload → `Error` (no conversion or per-element checks).
 - Keep the data unchanged until the status leaves `Busy` (also while an error stop completes). Use DMA-accessible RAM.
-- F7: with `Cacheable`, System cleans the source (`CacheClean`); `NonCacheable` skips it for all channels, without range detection. TX needs no invalidate. F4/G0 compile out cache calls.
+- F7: with `Cacheable`, System cleans the source (`CacheClean`); `NonCacheable` skips it for all channels, without range detection. TX needs no invalidate. F4/G0/L0/G4 compile out cache calls.
 
 **Hardware limitations:** F4/F7 TIM4 has no CH4 DMA request. TIM2 CH2/CH4 share hardware request routing and cannot work independently with CCDS = 1 — that combination is rejected. Timer DMA burst mode is not used.
 
@@ -308,8 +326,40 @@ if (ws.SetUp(800000, nullptr, period) == SysInitStatus::InitOK
 
 - `period` is ticks, not the ARR register value: `period = 80` → ARR = 79.
 - Choose the CCR values and reset-trailer length for your real clock and LED datasheet.
-- The colour encoder is unchanged; `GetOutput()`/`AttachDMA()` are no longer needed.
+- `WS2812B_Strip<N>` supplies `uint16_t` elements for a 16-bit timer. Use `WS2812B_Strip<N, reset_slots, uint32_t>` for 32-bit DMA.
 - DMA TC releases the buffer; the physical end and the reset interval are produced by the waveform itself.
+
+### WS2812B on STM32L0 and STM32G4
+
+These examples use TIM2 CH1 on PA0. L072 uses a named DMA route and half-word transfers. G474 uses a physical DMA channel with DMAMUX and word transfers. After System/RCC initialization, with the timer clocks indicated, call `StartStrip()` once. Select the reset-trailer length for the actual strip.
+
+```cpp
+#include "tim.hpp"
+#include "ws2812b.hpp"
+
+using T = TIM::_2;
+
+#if defined(STM32L0)
+constexpr uint32_t period = 40; // TIM2 clock 32 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, T::DMA::CH1_DMA1_Channel5});
+WS2812B_Strip<8> strip(26, 13);
+#elif defined(STM32G4)
+constexpr uint32_t period = 200; // TIM2 clock 160 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, DMA1_Channel3_BASE});
+WS2812B_Strip<8, 40, uint32_t> strip(130, 65);
+#endif
+
+bool StartStrip()
+{
+    strip.SetAll(RGB::Red());
+    if (ws.SetUp(800000, nullptr, period) != SysInitStatus::InitOK
+        || ws.SetUpPWM(TIM::Channel::CH1) != SysInitStatus::InitOK
+        || ws.SendDMA(TIM::Channel::CH1, strip.Data(), strip.Len()) != SysStatus::OK)
+        return false;
+    ws.Start();
+    return true;
+}
+```
 
 ---
 
@@ -320,7 +370,7 @@ if (ws.SetUp(800000, nullptr, period) == SysInitStatus::InitOK
 - `SetUp()` registers the TIM on its Update/CC vectors (once if they share a vector).
 - `SetUpPWM()` registers a separate DMA handler for each bound DMA, even on a shared vector. Each DMA handler looks only at its own resource; the timer interrupt does not scan DMA flags.
 
-**Timer interrupt:** handles only enabled Update/CC events and leaves disabled (polled) flags alone. It takes no CCR snapshots — callbacks read hardware themselves (and reading CCR clears CCIF).
+**Timer interrupt:** separate hardware vectors acknowledge only their own enabled sources. A combined vector reads SR and DIER once and acknowledges enabled Update/CC flags. It takes no CCR snapshots — callbacks read hardware themselves (and reading CCR clears CCIF).
 
 **Rules:**
 
@@ -431,7 +481,7 @@ const uint32_t high_ticks   = measure.GetCapture(TIM::Channel::CH2);
 
 **`SetUpOnePulse()`** — sets one-pulse mode (OPM) once before `Start()`; hardware clears CEN at Update. Affects the whole timer.
 
-**Routes:** ITR0…ITR3 use the normal TRGO mapping, filtered by what CMSIS declares for the device. OC1-only slots and remapped inputs are not treated as TRGO. Unsupported routes → `InitError`. F410: TIM5 → TIM1 is supported; the TIM5 LPTIM input is outside this API. Keep the source initialized while the receiver runs.
+**Routes:** each family uses its own TRGO-to-ITR mapping, filtered by what CMSIS declares for the device. OC1-only slots and remapped inputs are not treated as TRGO. Unsupported routes → `InitError`. F410: TIM5 → TIM1 is supported; the TIM5 LPTIM input is outside this API. Keep the source initialized while the receiver runs.
 
 ### Finite pulse series
 
@@ -455,7 +505,8 @@ if (burst.SetUpPulseBurst(TIM::Channel::CH1, 1000, 1000) == SysInitStatus::InitO
 | F4 (TIM1/TIM8) | 256 |
 | F7 (TIM1/TIM8) | 65536 |
 | G0 TIM1 | 65536 |
-| G0 TIM15/16/17 | 256 |
+| G0/G4 TIM15/16/17 | 256 |
+| G4 TIM1/8/20 | 65536 |
 
 Timers without RCR or out-of-range counts → error. There is no software counting or automatic fallback. See [RM0410, TIMx_RCR](https://www.st.com/resource/en/reference_manual/rm0410-stm32f76xxx-and-stm32f77xxx-advanced-armbased-32bit-mcus-stmicroelectronics.pdf), [RM0444, TIM15_RCR](https://www.st.com/resource/en/reference_manual/rm0444-stm32g0x1-advanced-armbased-32bit-mcus-stmicroelectronics.pdf).
 
@@ -480,11 +531,38 @@ if (pulses.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
 - `StopAfter()`/`StopAt()` arm one compare while both timers are stopped; the target must be ahead of CNT within the current period. Reset the counter before a new series if needed. A pending CC1IF is cleared when arming.
 - On completion: CC1IE off, both timers stopped, callback called once.
 
-> **IRQ stop has latency:** the source can emit extra pulses before the CPU clears CEN, and the last one may be partial. Stopping does not force the output LOW. Hardware gating feedback is not implemented — use method 1 when exact termination is needed and the timer has RCR.
+> **IRQ stop has latency:** the source can emit extra pulses before the CPU clears CEN, and the last one may be partial. For hardware termination, use RCR or the STEP mode below.
+
+### STEP/DIR with live speed changes
+
+`SetUpStep(channel, frequency_hz, high_us, dir = nullptr)` reserves the timer and configures STEP LOW. Pass a channel and pin in the constructor. Pass a second `TIM*` there if you want position counting and relative moves. Use `SetUpStep()` as the timer's setup call.
+
+- `StartStep(reverse)` starts continuous motion. `Start()` is shorthand for `StartStep(false)` in this mode. `Move(steps)` starts a signed relative move from the current position. `RunPulses(N)` starts a positive move.
+- `SetFreq(hz)` works while stopped and during either kind of motion. It keeps CCR fixed and updates PSC and ARR together at a period boundary. `high_us` sets the minimum HIGH duration at PSC = 0. HIGH grows with the prescaler. The requested rate must leave at least one counter tick for LOW. Confirm HIGH, LOW and DIR setup times against your STEP/DIR input.
+- An optional DIR pin is configured as an output and driven LOW for forward or HIGH for reverse. Keep the object alive until `DeInit()`. For an external DIR output, set the level and satisfy its setup time before calling `StartStep(reverse)` or `Move(steps)`. Pass the same direction to TIM so CNT follows the physical direction.
+- With a counter attached, `GetPosition()` reads its CNT as a signed 16-bit or 32-bit value. It starts at zero after setup, counts falling edges during both kinds of motion and wraps at the counter width. Choose a 32-bit counter for a larger position range. A relative move must fit within one counter revolution. Without a counter, `GetPosition()` returns zero and `Move()` returns `Error`.
+- The selected PWM channel drives STEP. The generator's CH1 emits an internal compare at the falling edge. The second TIM counts those events and uses its own CH1 compare to close the generator gate at the target position. Both timers need matching TRGO/ITR routes in both directions. The final LOW interval must give the gate time to close before the next rising edge. Completion uses hardware and can be polled via `StepRunning()`.
+- Calls are serialized in main. Start a new command after `StepRunning()` returns false. `Stop()` is immediate and can shorten an in-progress HIGH. The position counts pulses that reached their falling-edge compare. `DeInit()` releases both timers when a counter is attached.
+
 
 ---
 
 ## 12. Usage Examples
+
+| Task | Build it from these calls |
+| --- | --- |
+| [Periodic IRQ and channel compares](#several-channel-interrupts-without-gpio-pins) | `SetUp(freq, callback)` → `SetCompareIRQ()` → `Start()`. |
+| [PWM with capture and compare](#pwm-capture-and-compare-on-one-timer) | `SetUp(freq, nullptr, period)` → `SetUpPWM()` + `SetUpCapture()` + `SetCompareIRQ()` → `Start()`. |
+| [PWM from DMA](#8-independent-pwm-dma) | Constructor DMA route → `SetUp()` → `SetUpPWM()` → `SendDMA()` → `Start()`. |
+| [Encoder input](#encoder) | CH1/CH2 pins → `SetUpEncoder()` → `Start()` → `Count()`. |
+| [A/B output](#quadrature-generation) | Two channel pins and a second TIM → `SetUpQuadrature()` → `GenPulse()`. |
+| [PWM input](#pwm-input) | `SetUp(freq, nullptr, period)` → `SetUpPulseMeasure()` → `Start()` → `GetCapture()`. |
+| [ADC trigger](#7-hardware-triggers) | `SetUp()` → `SetUpTrigger()` or channel compare → arm the ADC. |
+| [Timer link](#link-two-tims-over-itr) | Configure source TRGO → `SetUpSlave()` → start the pair. |
+| [External event count and IRQ stop](#finite-pulse-series) | `SetUpCounter()` → `Count()` or arm `StopAfter()`/`StopAt()` before starting. |
+| [One period or a fixed burst](#one-period-and-hardware-counted-pulse-burst) | `SetUpOnePulse()` after base setup, or `SetUpPulseBurst()` → `RunPulses()`. |
+| [Continuous STEP](#continuous-step-on-one-tim) | `SetUpStep()` → `StartStep()` → `SetFreq()`. |
+| [STEP position and finite moves](#step-with-a-position-counter-and-a-dir-pin) | Add the second TIM → `SetUpStep()` → `StartStep()` or `Move()` → `GetPosition()`. |
 
 Additional complete scenarios below are independent configurations. Call setup functions from main after System/RCC initialization, unless the example explicitly configures RCC. Do not run examples that own the same peripheral simultaneously.
 
@@ -509,6 +587,146 @@ if (pwm.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
 Other examples are in their sections: periodic IRQ (4), PWM (5), capture/compare (6), trigger (7), DMA (8), WS2812B (9), encoder, quadrature, PWM input, pulse series (11).
 
 ---
+
+### Continuous STEP on one TIM
+
+On G031, TIM14 generates STEP on PA7 (CH1). The three functions are called from the application after System and RCC initialization. Connect DIR to a fixed level for this example.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM step(TIM::_14::instance, {TIM::_14::CH1::PA7});
+
+bool StartMotor()
+{
+    return step.SetUpStep(TIM::Channel::CH1, 1000, 2) == SysInitStatus::InitOK
+        && step.StartStep() == SysStatus::OK;
+}
+
+SysStatus ChangeSpeed() { return step.SetFreq(4000); }
+void StopMotor() { step.Stop(); }
+SysStatus RestartMotor() { return step.StartStep(); }
+```
+
+### STEP with a position counter and a DIR pin
+
+On G031, TIM3 CH2 drives STEP on PA7. TIM2 holds the position. CH1 of TIM3 is used internally. PB0 drives DIR. Start the first move after System/RCC initialization, call `ChangeMoveSpeed()` while it runs and call `ReturnMove()` after completion. The two moves finish at +100 and −100 respectively. `JogReverse()` starts continuous reverse travel, with position counting still active.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM position(TIM::_2::instance);
+constinit TIM axis(TIM::_3::instance, {TIM::_3::CH2::PA7}, {}, {}, {}, &position);
+constinit PIN dir(GPIOB_BASE, 0);
+
+bool StartMove()
+{
+    return axis.SetUpStep(TIM::Channel::CH2, 1000, 2, &dir) == SysInitStatus::InitOK
+        && axis.Move(+100) == SysStatus::OK;
+}
+
+SysStatus ChangeMoveSpeed() { return axis.SetFreq(3000); }
+SysStatus ReturnMove() { return axis.Move(-200); }
+SysStatus JogReverse() { return axis.StartStep(true); }
+bool Moving() { return axis.StepRunning(); }
+int32_t ReadPosition() { return axis.GetPosition(); }
+```
+
+For **application-controlled DIR**, call `SetUpStep(CH2, 1000, 2)` without a DIR pin. Set DIR externally and wait for the driver's setup time in the application before calling `Move(-200)` or `StartStep(true)`. With no second timer, the same direction rule applies and continuous motion is available through `StartStep()`.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM coord(TIM::_2::instance);
+constinit TIM externalAxis(TIM::_3::instance, {TIM::_3::CH2::PA7}, {}, {}, {}, &coord);
+constinit PIN externalDir(GPIOB_BASE, 0);
+
+bool SetUpExternalDir()
+{
+    externalDir.SetUp(PIN::TYPE::OUTPUT_PushPull);
+    return externalAxis.SetUpStep(TIM::Channel::CH2, 1000, 2) == SysInitStatus::InitOK;
+}
+
+bool PrepareReverse()
+{
+    if (externalAxis.StepRunning()) return false;
+    externalDir.SetLevel(true);
+    return true;
+}
+
+// Call from main after the DIR setup time has elapsed.
+SysStatus StartReverse() { return externalAxis.Move(-200); }
+```
+
+### PWM, capture and compare on one timer
+
+On G031, TIM3 generates PWM on PA6 and captures rising edges on PA7. CH3 schedules an internal compare callback. All channels share the same counter and period. The callback handlers only count events. The application reads the last capture directly.
+
+```cpp
+#include "tim.hpp"
+
+using Ch = TIM::Channel;
+constinit TIM mixed(TIM::_3::instance, {TIM::_3::CH1::PA6}, {TIM::_3::CH2::PA7});
+uint32_t capture_events = 0;
+uint32_t compare_events = 0;
+
+void OnCapture() { ++capture_events; }
+void OnCompare() { ++compare_events; }
+
+bool StartMixed()
+{
+    if (mixed.SetUp(1000, nullptr, 1000) != SysInitStatus::InitOK
+        || mixed.SetUpPWM(Ch::CH1, 250) != SysInitStatus::InitOK
+        || mixed.SetUpCapture(Ch::CH2, &OnCapture) != SysInitStatus::InitOK
+        || mixed.SetCompareIRQ(Ch::CH3, 750, &OnCompare) != SysInitStatus::InitOK)
+        return false;
+    mixed.Start();
+    return true;
+}
+
+uint32_t ReadCapture() { return mixed.GetCapture(Ch::CH2); }
+```
+
+### Link two TIMs over ITR
+
+On G031, TIM3 supplies TRGO and TIM2 receives it. Select one `SlaveMode` when calling `StartLink()`. For Reset, Trigger and ExternalClock the source signal is Update. For Gated the source is OC1Ref at 50% duty. The receiver's PSC still applies in ExternalClock mode.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM source(TIM::_3::instance, {TIM::_3::CH1::PA6});
+constinit TIM receiver(TIM::_2::instance);
+
+bool StartLink(TIM::SlaveMode mode)
+{
+    if (source.SetUp(1000, nullptr, 1000) != SysInitStatus::InitOK
+        || receiver.SetUp(100, nullptr, 10000) != SysInitStatus::InitOK)
+        return false;
+
+    auto trigger = TIM::Trigger::Update;
+    if (mode == TIM::SlaveMode::Gated) {
+        if (source.SetUpPWM(TIM::Channel::CH1, 500) != SysInitStatus::InitOK)
+            return false;
+        trigger = TIM::Trigger::OC1Ref;
+    }
+    if (source.SetUpTrigger(trigger) != SysInitStatus::InitOK
+        || receiver.SetUpSlave(&source, mode) != SysInitStatus::InitOK)
+        return false;
+
+    if (mode != TIM::SlaveMode::Trigger) receiver.Start();
+    source.Start();
+    return true;
+}
+```
+
+| Call | Receiver behaviour |
+| --- | --- |
+| `StartLink(TIM::SlaveMode::Reset)` | Each source Update resets CNT. |
+| `StartLink(TIM::SlaveMode::Trigger)` | The first source Update starts the receiver. |
+| `StartLink(TIM::SlaveMode::Gated)` | The receiver clock runs during the HIGH part of OC1Ref. |
+| `StartLink(TIM::SlaveMode::ExternalClock)` | Source events clock the receiver through its prescaler. |
+
+For a pin-free **ComparePulse** source, use `SetUp(1000, nullptr, 1000)` → `SetCompareIRQ(CH1, 250, nullptr)` → `SetUpTrigger(TIM::Trigger::ComparePulse)`. Arm the receiver before starting the source.
 
 ### Several channel interrupts without GPIO pins
 
@@ -590,6 +808,25 @@ void Run() {
 }
 ```
 
+### PWM on L0 and G4
+
+L0 exposes TIM2/3/6/7/21/22 where present. Its ordinary timers have no repetition counter, so use a second timer to stop a finite series. G4 exposes TIM1/2/3/4/5/6/7/8/15/16/17/20 where present. Both families support Update TRGO and the verified TRGO-to-ITR connections. See [RM0376](https://www.st.com/resource/en/reference_manual/rm0376-ultralowpower-stm32l0x2-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) and [RM0440](https://www.st.com/resource/en/reference_manual/dm00355726.pdf).
+
+```cpp
+#if defined(STM32L0)
+using Timer = TIM::_2;
+constinit TIM pwm(Timer::instance, {Timer::CH1::PA0, Timer::DMA::CH1_DMA1_Channel5});
+#elif defined(STM32G4)
+using Timer = TIM::_1;
+constinit TIM pwm(Timer::instance, {Timer::CH1::PA8, DMA1_Channel1_BASE});
+#endif
+// main:
+if (pwm.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
+    && pwm.SetUpPWM(TIM::Channel::CH1, 500) == SysInitStatus::InitOK) {
+    pwm.Start();
+}
+```
+
 ---
 
 ## 13. Edge Cases
@@ -657,7 +894,7 @@ void Run() {
 
 ## 2. Постоянная инициализация и диагностика конструктора
 
-Объявляйте объект глобально с `constinit` (или как `static constinit` внутри функции). Аргументы: `TIM::_N::instance`, до четырёх привязок каналов `{вывод, dma}` и необязательный второй `TIM*`. DMA — именованный маршрут `_N::DMA::...` на F4/F7 или физический `DMAx_Channely_BASE` на G0 (номер запроса подставляет таймер).
+Объявляйте объект глобально с `constinit` (или как `static constinit` внутри функции). Аргументы: `TIM::_N::instance`, до четырёх привязок каналов `{вывод, dma}` и необязательный второй `TIM*`. DMA — именованный маршрут `_N::DMA::...` на F4/F7/L0 или физический `DMAx_Channely_BASE` на G0/G4 (номер запроса подставляет таймер).
 
 Что происходит при неверном аргументе (например, вывод TIM2 у TIM3 или один канал дважды):
 
@@ -700,6 +937,7 @@ constinit TIM generator(TIM::_3::instance, {TIM::_3::CH1::PA6}, {TIM::_3::CH2::P
 
 - Объектов каналов, `GetOutput()` и `AttachDMA()` нет.
 - Роль канала задаётся один раз его функцией настройки; повторная настройка того же канала отклоняется (даже с `nullptr` callback).
+- Второй объект для того же аппаратного TIM может захватить его после `DeInit()` первого.
 - `DeInit()` очищает роли и занятые ресурсы, сохраняя привязки конструктора.
 - TIM владеет всеми четырьмя объектами DMA; объект должен жить всё время работы. Деструктор ничего не освобождает.
 - Настройка и изменения реестра выполняются в `main`, никогда в callback.
@@ -741,6 +979,23 @@ actual_Update = CNT_clock / period
 void Tick();
 constinit TIM tick(TIM::_3::instance);
 if (tick.SetUp(1000, &Tick) == SysInitStatus::InitOK) tick.Start();   // прерывание Update 1 кГц
+```
+
+
+### Смена частоты
+
+`SetFreq(hz)` записывает PSC по текущему ARR с тем же округлением делителя, что и `SetUp()`. Значения CCR и заполнение PWM сохраняются. Для квадратуры `hz` — полные циклы A/B в секунду. В этих режимах работающий таймер возвращает `Busy`, энкодер и внешний счётчик — `Error`.
+
+[Режим STEP](#stepdir-со-сменой-скорости-на-ходу) принимает новую частоту на ходу и меняет оба регистра PSC и ARR.
+
+Делитель применяется при следующем Update. `RunPulses()` и `GenPulse()` уже загружают его до первого импульса. При обычном `Start()` первый период PWM может пройти со старым делителем. До Update `GetCounterClock()` показывает записанный делитель.
+
+```cpp
+// Из main после аппаратной остановки предыдущей серии.
+if (timer.SetFreq(4000) == SysStatus::OK) {
+    const auto status = timer.RunPulses(100);
+    // Проверьте status.
+}
 ```
 
 ---
@@ -835,13 +1090,13 @@ if (sampling.SetUp(1000) == SysInitStatus::InitOK) {
 - Прямому событию CCx TRGO не нужен: настройте сравнение и выберите этот источник в АЦП.
 - Таблицы EXTSEL принадлежат АЦП, а не TIM. Конструктор АЦП принимает `TIM*` и источник.
 - Настраивайте TIM до `SetUp()` АЦП. `Start()` АЦП сначала готовит захват, затем запускает этот таймер; остановка/ошибка АЦП его останавливает.
-- Отдельного `TIM_TriggerGenerator` нет. Примеры совместной работы — в [ADC.md](ADC.md).
+- См. примеры АЦП для [L0 с TIM2 TRGO](ADC.md#stm32l072-с-tim2-trgo) и [G4 с TIM3 CC1](ADC.md#stm32g474-с-tim3-cc1-и-кольцевым-dma).
 
 ---
 
 ## 8. Независимые PWM DMA
 
-**Политика DMA-буферов.** Последний аргумент конструктора — `System::CachePolicy`, неизменный для объекта. По умолчанию `Cacheable`: можно передавать любой допустимый DMA-буфер, включая некешируемую память; на F7 драйвер выполняет обычное обслуживание кеша без определения области памяти. `NonCacheable` пропускает все вызовы обслуживания кеша для всех DMA-каналов TIM. В этом режиме приложение обязано размещать **все** используемые объектом буферы целиком в DTCM или некешируемой памяти MPU; передача кешируемого буфера — ошибка вызывающего кода. Политика не размещает буферы и не настраивает MPU. На F4/G0 при обоих значениях операций с кешем нет. Требования к завершению DMA и владению буфером сохраняются.
+**Политика DMA-буферов.** Последний аргумент конструктора — `System::CachePolicy`, неизменный для объекта. По умолчанию `Cacheable`: можно передавать любой допустимый DMA-буфер, включая некешируемую память; на F7 драйвер выполняет обычное обслуживание кеша без определения области памяти. `NonCacheable` пропускает все вызовы обслуживания кеша для всех DMA-каналов TIM. В этом режиме приложение обязано размещать **все** используемые объектом буферы целиком в DTCM или некешируемой памяти MPU; передача кешируемого буфера — ошибка вызывающего кода. Политика не размещает буферы и не настраивает MPU. На F4/G0/L0/G4 при обоих значениях операций с кешем нет. Требования к завершению DMA и владению буфером сохраняются.
 
 Пример F7 (этому объекту передаются только некешируемые буферы):
 
@@ -867,7 +1122,7 @@ PWM через DMA подаёт в канал буфер значений CCR �
 // F4/F7:
 constexpr TIM::DMAReq dma1 = TIM::_1::DMA::CH1_DMA2_Stream1;
 constexpr TIM::DMAReq dma2 = TIM::_1::DMA::CH2_DMA2_Stream2;
-// G0 вместо них:
+// G0/G4 вместо них:
 // constexpr TIM::DMAReq dma1 = DMA1_Channel2_BASE;
 // constexpr TIM::DMAReq dma2 = DMA1_Channel3_BASE;
 constinit TIM waveform(TIM::_1::instance, {TIM::_1::CH1::PA8, dma1}, {TIM::_1::CH2::PA9, dma2});
@@ -888,7 +1143,7 @@ constinit TIM waveform(TIM::_1::instance, {TIM::_1::CH1::PA8, dma1}, {TIM::_1::C
 
 - Длина 1…65535 элементов; несоответствие перегрузки → `Error` (конвертации и поэлементной проверки нет).
 - Не меняйте данные, пока статус `Busy` (в том числе пока завершается остановка после ошибки). Используйте память, доступную DMA.
-- F7: при `Cacheable` System очищает источник (`CacheClean`); `NonCacheable` пропускает вызовы для всех каналов без определения области. Инвалидация для TX не нужна. На F4/G0 вызовы кеша исключены при компиляции.
+- F7: при `Cacheable` System очищает источник (`CacheClean`); `NonCacheable` пропускает вызовы для всех каналов без определения области. Инвалидация для TX не нужна. На F4/G0/L0/G4 вызовы кеша исключены при компиляции.
 
 **Аппаратные ограничения:** у TIM4 на F4/F7 нет DMA-запроса CH4. Маршруты запросов TIM2 CH2/CH4 пересекаются и не могут работать независимо при CCDS = 1 — такое сочетание отклоняется. Burst-режим DMA таймера не используется.
 
@@ -919,8 +1174,40 @@ if (ws.SetUp(800000, nullptr, period) == SysInitStatus::InitOK
 
 - `period` — тики, а не значение регистра ARR: `period = 80` → ARR = 79.
 - Значения CCR и длину reset-паузы подберите под реальную частоту и datasheet светодиодов.
-- Кодирование цветов не изменилось; `GetOutput()`/`AttachDMA()` больше не нужны.
+- `WS2812B_Strip<N>` выдаёт элементы `uint16_t` для 16-битного таймера. Для 32-битного DMA используйте `WS2812B_Strip<N, reset_slots, uint32_t>`.
 - DMA TC освобождает буфер; физическое окончание и reset-интервал формирует сама последовательность.
+
+### WS2812B на STM32L0 и STM32G4
+
+В обоих примерах TIM2 CH1 работает на PA0. У L072 именованный маршрут DMA и передача полусловами. У G474 физический канал DMA с DMAMUX и передача словами. Один раз вызовите `StartStrip()` после System/RCC при указанных частотах таймера. Длину reset-паузы задайте по своей ленте.
+
+```cpp
+#include "tim.hpp"
+#include "ws2812b.hpp"
+
+using T = TIM::_2;
+
+#if defined(STM32L0)
+constexpr uint32_t period = 40; // TIM2 clock 32 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, T::DMA::CH1_DMA1_Channel5});
+WS2812B_Strip<8> strip(26, 13);
+#elif defined(STM32G4)
+constexpr uint32_t period = 200; // TIM2 clock 160 MHz
+constinit TIM ws(T::instance, {T::CH1::PA0, DMA1_Channel3_BASE});
+WS2812B_Strip<8, 40, uint32_t> strip(130, 65);
+#endif
+
+bool StartStrip()
+{
+    strip.SetAll(RGB::Red());
+    if (ws.SetUp(800000, nullptr, period) != SysInitStatus::InitOK
+        || ws.SetUpPWM(TIM::Channel::CH1) != SysInitStatus::InitOK
+        || ws.SendDMA(TIM::Channel::CH1, strip.Data(), strip.Len()) != SysStatus::OK)
+        return false;
+    ws.Start();
+    return true;
+}
+```
 
 ---
 
@@ -931,7 +1218,7 @@ if (ws.SetUp(800000, nullptr, period) == SysInitStatus::InitOK
 - `SetUp()` регистрирует TIM на векторах Update/CC (один раз, если вектор общий).
 - `SetUpPWM()` регистрирует отдельный обработчик для каждого привязанного DMA, даже на общем векторе. Каждый DMA-обработчик смотрит только свой ресурс; прерывание таймера флаги DMA не опрашивает.
 
-**Прерывание таймера:** обрабатывает только разрешённые события Update/CC, не трогая выключенные (опрашиваемые) флаги. Снимков CCR нет — callback сам читает аппаратное значение (чтение CCR сбрасывает CCIF).
+**Прерывание таймера:** отдельные векторы обслуживают только свои разрешённые источники. На общем векторе драйвер читает SR и DIER по одному разу и сбрасывает разрешённые флаги Update/CC. Снимков CCR нет — callback сам читает аппаратное значение (чтение CCR сбрасывает CCIF).
 
 **Правила:**
 
@@ -1042,7 +1329,7 @@ const uint32_t high_ticks   = measure.GetCapture(TIM::Channel::CH2);
 
 **`SetUpOnePulse()`** — однократно, до `Start()`, задаёт режим одного импульса (OPM): аппаратный Update снимает CEN. Влияет на весь таймер.
 
-**Маршруты:** ITR0…ITR3 используют обычное отображение TRGO с учётом таймеров, объявленных в CMSIS. Слоты с прямым OC1 и переназначенные входы за TRGO не выдаются. Неподдерживаемый маршрут → `InitError`. На F410 поддерживается TIM5 → TIM1; вход LPTIM таймера TIM5 к этому API не относится. Источник должен оставаться настроенным всё время работы приёмника. См. [RM0401, таблицы 59/63](https://www.st.com/resource/en/reference_manual/rm0401-stm32f410-advanced-armbased-32bit-mcus-stmicroelectronics.pdf), [RM0444, таблицы 119/123/130](https://www.st.com/resource/en/reference_manual/rm0444-stm32g0x1-advanced-armbased-32bit-mcus-stmicroelectronics.pdf).
+**Маршруты:** у каждого семейства своё отображение TRGO → ITR с учётом таймеров, объявленных в CMSIS. Слоты с прямым OC1 и переназначенные входы за TRGO не выдаются. Неподдерживаемый маршрут → `InitError`. На F410 поддерживается TIM5 → TIM1; вход LPTIM таймера TIM5 к этому API не относится. Источник должен оставаться настроенным всё время работы приёмника. См. [RM0401, таблицы 59/63](https://www.st.com/resource/en/reference_manual/rm0401-stm32f410-advanced-armbased-32bit-mcus-stmicroelectronics.pdf), [RM0444, таблицы 119/123/130](https://www.st.com/resource/en/reference_manual/rm0444-stm32g0x1-advanced-armbased-32bit-mcus-stmicroelectronics.pdf).
 
 ### Конечная серия импульсов
 
@@ -1066,7 +1353,8 @@ if (burst.SetUpPulseBurst(TIM::Channel::CH1, 1000, 1000) == SysInitStatus::InitO
 | F4 (TIM1/TIM8) | 256 |
 | F7 (TIM1/TIM8) | 65536 |
 | G0 TIM1 | 65536 |
-| G0 TIM15/16/17 | 256 |
+| G0/G4 TIM15/16/17 | 256 |
+| G4 TIM1/8/20 | 65536 |
 
 Таймер без RCR или превышение диапазона → ошибка. Программного счёта и автоматического перехода на второй таймер нет.
 
@@ -1091,11 +1379,38 @@ if (pulses.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
 - `StopAfter()`/`StopAt()` взводят одно сравнение при остановленных обоих таймерах; цель должна быть впереди CNT в текущем периоде. Для новой серии при необходимости сначала сбросьте счётчик. Старый CC1IF при взведении сбрасывается.
 - При завершении: CC1IE выключается, оба таймера останавливаются, callback вызывается один раз.
 
-> **Остановка из прерывания имеет задержку:** до снятия CEN источник может выдать лишние импульсы, последний может оказаться неполным. Остановка не переводит выход в LOW принудительно. Аппаратная обратная связь (gated) не реализована — если нужна точная остановка и у таймера есть RCR, используйте способ 1.
+> **Остановка из прерывания имеет задержку:** до снятия CEN источник может выдать лишние импульсы, а последний может оказаться неполным. Для аппаратной остановки используйте RCR или режим STEP ниже.
+
+### STEP/DIR со сменой скорости на ходу
+
+`SetUpStep(канал, частота_Гц, high_us, dir = nullptr)` занимает таймер и выставляет STEP в LOW. Канал и пин задаются в конструкторе. Для чтения координаты и относительных перемещений там же передайте указатель на второй TIM. Настройку таймера начинайте с `SetUpStep()`.
+
+- `StartStep(reverse)` запускает непрерывное движение. В этом режиме `Start()` равнозначен `StartStep(false)`. `Move(steps)` перемещает на заданное число шагов со знаком от текущей позиции. `RunPulses(N)` запускает перемещение в положительном направлении.
+- `SetFreq(hz)` работает при остановке и в движении обоих видов. CCR фиксирован. PSC и ARR применяются вместе на границе периода. `high_us` задаёт минимальную длительность HIGH при PSC = 0. HIGH удлиняется при росте делителя. Частота должна оставлять хотя бы один тик счётчика для LOW. Сверьте времена HIGH, LOW и установки DIR с документацией драйвера двигателя.
+- Если передан пин DIR, драйвер настраивает его на выход и выставляет LOW для прямого или HIGH для обратного направления. Объект пина должен жить до `DeInit()`. Если DIR управляется извне, выставьте его и выдержите время установки до вызова `StartStep(reverse)` или `Move(steps)`. Передайте TIM то же направление, чтобы CNT соответствовал направлению двигателя.
+- При подключённом счётчике `GetPosition()` читает его CNT как знаковое 16- или 32-битное число. После настройки позиция равна нулю, затем счётчик учитывает спады STEP в обоих режимах и циклически переполняется в пределах разрядности. Для большего диапазона координат берите 32-битный TIM. Одно относительное перемещение должно укладываться в один оборот счётчика. Без второго TIM `GetPosition()` возвращает ноль, а `Move()` — `Error`.
+- Выбранный PWM-канал формирует STEP. CH1 генератора выдаёт внутреннее событие сравнения на спаде STEP, а второй TIM считает эти события и через собственный CH1 закрывает разрешение генератора по достижении цели. Нужны маршруты TRGO/ITR между обоими таймерами в обе стороны. Последний интервал LOW должен быть достаточен, чтобы запрет дошёл до генератора до следующего фронта. Завершение происходит аппаратно и проверяется через `StepRunning()`.
+- Вызывайте функции последовательно из main. Новое движение запускайте после `StepRunning() == false`. `Stop()` действует сразу и может укоротить текущий HIGH. В позиции учтены импульсы, дошедшие до сравнения на спаде. `DeInit()` освобождает оба таймера, если счётчик подключён.
+
 
 ---
 
 ## 12. Примеры использования
+
+| Задача | Последовательность настройки |
+| --- | --- |
+| [Периодическое IRQ и события каналов](#несколько-прерываний-по-каналам-без-gpio-пинов) | `SetUp(freq, callback)` → `SetCompareIRQ()` → `Start()`. |
+| [PWM, захват и compare](#pwm-захват-и-compare-на-одном-таймере) | `SetUp(freq, nullptr, period)` → `SetUpPWM()` + `SetUpCapture()` + `SetCompareIRQ()` → `Start()`. |
+| [PWM через DMA](#8-независимые-pwm-dma) | Маршрут DMA в конструкторе → `SetUp()` → `SetUpPWM()` → `SendDMA()` → `Start()`. |
+| [Вход энкодера](#энкодер) | Пины CH1/CH2 → `SetUpEncoder()` → `Start()` → `Count()`. |
+| [Генерация A/B](#генерация-квадратуры) | Два выходных канала и второй TIM → `SetUpQuadrature()` → `GenPulse()`. |
+| [Измерение PWM](#измерение-импульса) | `SetUp(freq, nullptr, period)` → `SetUpPulseMeasure()` → `Start()` → `GetCapture()`. |
+| [Триггер ADC](#7-trgo-и-adc) | `SetUp()` → `SetUpTrigger()` или compare канала → взвести АЦП. |
+| [Связка TIM](#связка-двух-tim-по-itr) | Настроить TRGO источника → `SetUpSlave()` → запустить пару. |
+| [Счёт внешних событий и остановка из IRQ](#конечная-серия-импульсов) | `SetUpCounter()` → читать `Count()` или заранее взвести `StopAfter()`/`StopAt()`. |
+| [Один период или серия с фиксированной частотой](#один-период-и-аппаратная-серия-импульсов) | `SetUpOnePulse()` после общей настройки либо `SetUpPulseBurst()` → `RunPulses()`. |
+| [Непрерывный STEP](#непрерывный-step-на-одном-tim) | `SetUpStep()` → `StartStep()` → `SetFreq()`. |
+| [Координата STEP и перемещение](#step-со-счётчиком-координаты-и-пином-dir) | Добавить второй TIM → `SetUpStep()` → `StartStep()` или `Move()` → `GetPosition()`. |
 
 Дополнительные полные сценарии ниже — независимые конфигурации. Функции настройки вызываются из main после System/RCC, если пример явно не настраивает RCC сам. Не запускайте одновременно примеры, занимающие одну периферию.
 
@@ -1120,6 +1435,146 @@ if (pwm.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
 Остальные примеры — в разделах режимов: периодическое прерывание (4), PWM (5), захват/сравнение (6), триггер (7), DMA (8), WS2812B (9), энкодер, квадратура, измерение импульса, серии импульсов (11).
 
 ---
+
+### Непрерывный STEP на одном TIM
+
+На G031 TIM14 выдаёт STEP на PA7 (CH1). Функции вызываются приложением после инициализации System и RCC. В примере DIR подключён к постоянному уровню.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM step(TIM::_14::instance, {TIM::_14::CH1::PA7});
+
+bool StartMotor()
+{
+    return step.SetUpStep(TIM::Channel::CH1, 1000, 2) == SysInitStatus::InitOK
+        && step.StartStep() == SysStatus::OK;
+}
+
+SysStatus ChangeSpeed() { return step.SetFreq(4000); }
+void StopMotor() { step.Stop(); }
+SysStatus RestartMotor() { return step.StartStep(); }
+```
+
+### STEP со счётчиком координаты и пином DIR
+
+На G031 TIM3 CH2 выдаёт STEP на PA7, TIM2 хранит координату. CH1 таймера TIM3 используется внутри. DIR выведен на PB0. После System/RCC вызовите `StartMove()`, во время движения можно вызвать `ChangeMoveSpeed()`, а после завершения — `ReturnMove()`. Позиции после этих двух перемещений равны +100 и −100. `JogReverse()` даёт непрерывное движение назад с учётом координаты.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM position(TIM::_2::instance);
+constinit TIM axis(TIM::_3::instance, {TIM::_3::CH2::PA7}, {}, {}, {}, &position);
+constinit PIN dir(GPIOB_BASE, 0);
+
+bool StartMove()
+{
+    return axis.SetUpStep(TIM::Channel::CH2, 1000, 2, &dir) == SysInitStatus::InitOK
+        && axis.Move(+100) == SysStatus::OK;
+}
+
+SysStatus ChangeMoveSpeed() { return axis.SetFreq(3000); }
+SysStatus ReturnMove() { return axis.Move(-200); }
+SysStatus JogReverse() { return axis.StartStep(true); }
+bool Moving() { return axis.StepRunning(); }
+int32_t ReadPosition() { return axis.GetPosition(); }
+```
+
+Если **DIR управляется приложением**, вызовите `SetUpStep(CH2, 1000, 2)` без пина. Выставьте DIR и выдержите время установки перед `Move(-200)` или `StartStep(true)`. При работе без второго TIM правило направления то же, а непрерывное движение запускается через `StartStep()`.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM coord(TIM::_2::instance);
+constinit TIM externalAxis(TIM::_3::instance, {TIM::_3::CH2::PA7}, {}, {}, {}, &coord);
+constinit PIN externalDir(GPIOB_BASE, 0);
+
+bool SetUpExternalDir()
+{
+    externalDir.SetUp(PIN::TYPE::OUTPUT_PushPull);
+    return externalAxis.SetUpStep(TIM::Channel::CH2, 1000, 2) == SysInitStatus::InitOK;
+}
+
+bool PrepareReverse()
+{
+    if (externalAxis.StepRunning()) return false;
+    externalDir.SetLevel(true);
+    return true;
+}
+
+// Вызвать из main после выдержки времени установки DIR.
+SysStatus StartReverse() { return externalAxis.Move(-200); }
+```
+
+### PWM, захват и compare на одном таймере
+
+На G031 TIM3 выдаёт PWM на PA6 и захватывает восходящие фронты на PA7. CH3 формирует внутреннее событие сравнения. У всех каналов один счётчик и общий период. Обработчики отмечают события, а приложение читает последний захват напрямую.
+
+```cpp
+#include "tim.hpp"
+
+using Ch = TIM::Channel;
+constinit TIM mixed(TIM::_3::instance, {TIM::_3::CH1::PA6}, {TIM::_3::CH2::PA7});
+uint32_t capture_events = 0;
+uint32_t compare_events = 0;
+
+void OnCapture() { ++capture_events; }
+void OnCompare() { ++compare_events; }
+
+bool StartMixed()
+{
+    if (mixed.SetUp(1000, nullptr, 1000) != SysInitStatus::InitOK
+        || mixed.SetUpPWM(Ch::CH1, 250) != SysInitStatus::InitOK
+        || mixed.SetUpCapture(Ch::CH2, &OnCapture) != SysInitStatus::InitOK
+        || mixed.SetCompareIRQ(Ch::CH3, 750, &OnCompare) != SysInitStatus::InitOK)
+        return false;
+    mixed.Start();
+    return true;
+}
+
+uint32_t ReadCapture() { return mixed.GetCapture(Ch::CH2); }
+```
+
+### Связка двух TIM по ITR
+
+На G031 TIM3 выдаёт TRGO, а TIM2 его принимает. Выберите один `SlaveMode` при вызове `StartLink()`. В режимах Reset, Trigger и ExternalClock источником служит Update. В режиме Gated источником служит OC1Ref с заполнением 50%. В ExternalClock события проходят через предделитель приёмника.
+
+```cpp
+#include "tim.hpp"
+
+constinit TIM source(TIM::_3::instance, {TIM::_3::CH1::PA6});
+constinit TIM receiver(TIM::_2::instance);
+
+bool StartLink(TIM::SlaveMode mode)
+{
+    if (source.SetUp(1000, nullptr, 1000) != SysInitStatus::InitOK
+        || receiver.SetUp(100, nullptr, 10000) != SysInitStatus::InitOK)
+        return false;
+
+    auto trigger = TIM::Trigger::Update;
+    if (mode == TIM::SlaveMode::Gated) {
+        if (source.SetUpPWM(TIM::Channel::CH1, 500) != SysInitStatus::InitOK)
+            return false;
+        trigger = TIM::Trigger::OC1Ref;
+    }
+    if (source.SetUpTrigger(trigger) != SysInitStatus::InitOK
+        || receiver.SetUpSlave(&source, mode) != SysInitStatus::InitOK)
+        return false;
+
+    if (mode != TIM::SlaveMode::Trigger) receiver.Start();
+    source.Start();
+    return true;
+}
+```
+
+| Вызов | Поведение приёмника |
+| --- | --- |
+| `StartLink(TIM::SlaveMode::Reset)` | Каждый Update источника сбрасывает CNT. |
+| `StartLink(TIM::SlaveMode::Trigger)` | Первый Update источника запускает приёмник. |
+| `StartLink(TIM::SlaveMode::Gated)` | Счётчик приёмника работает, пока OC1Ref в HIGH. |
+| `StartLink(TIM::SlaveMode::ExternalClock)` | События источника тактируют счётчик через его предделитель. |
+
+Для **ComparePulse** без пина используйте `SetUp(1000, nullptr, 1000)` → `SetCompareIRQ(CH1, 250, nullptr)` → `SetUpTrigger(TIM::Trigger::ComparePulse)`. Подготовьте приёмник до запуска источника.
 
 ### Несколько прерываний по каналам без GPIO-пинов
 
@@ -1198,6 +1653,25 @@ void Run() {
     one.Start();
     burst_done = false;
     if (burst.RunPulses(10) != SysStatus::OK) System::DebugTrap("TIM run");
+}
+```
+
+### PWM на L0 и G4
+
+На L0 доступны TIM2/3/6/7/21/22 при наличии в МК. У этих таймеров нет RCR. Для конечной серии можно использовать второй TIM. На G4 доступны TIM1/2/3/4/5/6/7/8/15/16/17/20 при наличии в МК. На обоих семействах поддерживаются Update TRGO и проверенные маршруты TRGO → ITR. См. [RM0376](https://www.st.com/resource/en/reference_manual/rm0376-ultralowpower-stm32l0x2-advanced-armbased-32bit-mcus-stmicroelectronics.pdf) и [RM0440](https://www.st.com/resource/en/reference_manual/dm00355726.pdf).
+
+```cpp
+#if defined(STM32L0)
+using Timer = TIM::_2;
+constinit TIM pwm(Timer::instance, {Timer::CH1::PA0, Timer::DMA::CH1_DMA1_Channel5});
+#elif defined(STM32G4)
+using Timer = TIM::_1;
+constinit TIM pwm(Timer::instance, {Timer::CH1::PA8, DMA1_Channel1_BASE});
+#endif
+// main:
+if (pwm.SetUp(1000, nullptr, 1000) == SysInitStatus::InitOK
+    && pwm.SetUpPWM(TIM::Channel::CH1, 500) == SysInitStatus::InitOK) {
+    pwm.Start();
 }
 ```
 

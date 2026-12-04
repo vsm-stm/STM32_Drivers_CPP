@@ -54,7 +54,8 @@ Declare the object at file scope with `constinit` (or as `static constinit` insi
 | Family | DMA argument |
 | --- | --- |
 | F4/F7 | Named route such as `USART::_3::DMA::TX_DMA1_Stream3` — it already encodes controller, stream, channel and direction. |
-| G0 | Physical channel address such as `DMA1_Channel2_BASE`; the USART supplies the DMAMUX request IDs. |
+| L0 | Named route such as `USART::_1::DMA::TX_DMA1_Channel2`. |
+| G0/G4 | Physical channel address such as `DMA1_Channel2_BASE`. USART supplies the DMAMUX request IDs. |
 
 What happens with a wrong argument:
 
@@ -111,7 +112,7 @@ After an RX error the next `Rx_Process()` starts reception again.
 **Packet end detection:**
 
 - F4/F7: IDLE requests a DMA stop; the packet is published from the DMA RX interrupt once the stop is confirmed.
-- G0: the last DMA request must be serviced before the IDLE stop, as described for USART.
+- G0/L0/G4: the last DMA request must be serviced before the IDLE stop, as described for USART.
 - Packets with line errors are not passed to the parser.
 
 Count and cache handover details: [UART.md](UART.md).
@@ -139,7 +140,7 @@ If the DMA start fails, DE is lowered immediately and the prepared reply is kept
 
 **When does DE go low?** Not when DMA finishes, but when the USART reports **TC** (transmission complete: the last stop bit has left the pin):
 
-- before starting, the old TC flag is cleared, then the TC interrupt is enabled;
+- `Send_DMA()` clears the old TC flag before transmission. `OnDmaTxComplete()` enables the USART TC interrupt after the DMA has finished;
 - the TC handler lowers DE, frees the buffer and disables only the TC interrupt source;
 - a DMA TX error also lowers DE and frees the buffer;
 - an RX error does **not** affect a reply being sent.
@@ -221,9 +222,12 @@ This is an illustrative custom function 0x41 echo, not a standard register-map i
 #include "Modbus-slave.hpp"
 #include <cstring>
 using U = USART::_1;
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
     PIN(GPIOB_BASE, 0), DMA1_Channel4_BASE, DMA1_Channel5_BASE);
+#elif defined(STM32L0)
+constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
+    PIN(GPIOB_BASE, 0), U::DMA::TX_DMA1_Channel2, U::DMA::RX_DMA1_Channel3);
 #else
 constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
     PIN(GPIOB_BASE, 0), U::DMA::TX_DMA2_Stream7, U::DMA::RX_DMA2_Stream5);
@@ -319,7 +323,8 @@ void Poll() { slave.Rx_Process(); }
 | Семейство | Аргумент DMA |
 | --- | --- |
 | F4/F7 | Именованный маршрут, например `USART::_3::DMA::TX_DMA1_Stream3` — в нём уже закодированы контроллер, поток, канал и направление. |
-| G0 | Адрес физического канала, например `DMA1_Channel2_BASE`; номера запросов DMAMUX подставляет USART. |
+| L0 | Именованный маршрут, например `USART::_1::DMA::TX_DMA1_Channel2`. |
+| G0/G4 | Адрес физического канала, например `DMA1_Channel2_BASE`. Номера запросов DMAMUX выбирает USART. |
 
 Что происходит при неверном аргументе:
 
@@ -361,7 +366,7 @@ SysInitStatus init = bus.SetUp(ModbusRTU_Slave::FrameFormat::E8_1);
 2. `SetUp(формат)` — настраивает USART и DMA, затем вывод DE (сначала в нём выставляется 0, потом он становится выходом).
 3. Вызывать `Rx_Process()` в основном цикле.
 
-На G0 в тех же позициях конструктора передаются физические каналы DMA; направление и номер запроса выбирает USART. Оба DMA обязательны. Неверные привязки диагностирует конструктор, как у USART. Повторный `SetUp()` — ошибка до вызова `DeInit()`.
+На L0 в тех же позициях конструктора передаются именованные маршруты, а на G0/G4 — адреса физических каналов DMA. Оба DMA обязательны. Неверные привязки диагностирует конструктор, как у USART. Повторный `SetUp()` — ошибка до вызова `DeInit()`.
 
 | FrameFormat | Линия | Значение |
 | --- | --- | --- |
@@ -397,7 +402,7 @@ SysInitStatus init = bus.SetUp(ModbusRTU_Slave::FrameFormat::E8_1);
 **Определение конца пакета:**
 
 - F4/F7: IDLE запрашивает остановку DMA; пакет публикуется из прерывания DMA RX после подтверждения остановки.
-- G0: последний запрос DMA должен быть обслужен до остановки по IDLE, как описано для USART.
+- G0/L0/G4: последний запрос DMA должен быть обслужен до остановки по IDLE, как описано для USART.
 - Пакеты с ошибками линии в парсер не передаются.
 
 Подробности о счётчике и кеше: [UART.md](UART.md).
@@ -438,7 +443,7 @@ SysStatus cancelled = bus.CancelTxBuffer();
 
 **Когда опускается DE?** Не по окончании DMA, а по флагу USART **TC** (передача завершена: последний стоп-бит покинул вывод):
 
-- перед запуском старый флаг TC сбрасывается, затем разрешается прерывание TC;
+- `Send_DMA()` сбрасывает старый флаг TC перед передачей. `OnDmaTxComplete()` разрешает прерывание USART TC по завершении DMA;
 - обработчик TC опускает DE, освобождает буфер и выключает только источник прерывания TC;
 - ошибка DMA TX тоже опускает DE и освобождает буфер;
 - ошибка приёма передачу ответа **не** прерывает.
@@ -520,9 +525,12 @@ SysStatus cancelled = bus.CancelTxBuffer();
 #include "Modbus-slave.hpp"
 #include <cstring>
 using U = USART::_1;
-#if defined(STM32G0)
+#if defined(STM32G0) || defined(STM32G4)
 constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
     PIN(GPIOB_BASE, 0), DMA1_Channel4_BASE, DMA1_Channel5_BASE);
+#elif defined(STM32L0)
+constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
+    PIN(GPIOB_BASE, 0), U::DMA::TX_DMA1_Channel2, U::DMA::RX_DMA1_Channel3);
 #else
 constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
     PIN(GPIOB_BASE, 0), U::DMA::TX_DMA2_Stream7, U::DMA::RX_DMA2_Stream5);

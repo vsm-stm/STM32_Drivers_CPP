@@ -1,17 +1,17 @@
 /**
  * @file dac.hpp
- * @brief Direct 12-bit DAC output for STM32F4/F7/G0.
+ * @brief Direct 12-bit DAC output for STM32F4/F7/G0/L0/G4.
  *
- * One object binds one DAC channel for its lifetime. SetUp() configures PA4
- * (CH1) or PA5 (CH2) as analog, selects direct writes with the output buffer
- * enabled, writes zero and enables the channel. The other channel is preserved.
- * Initialize System/RCC first; the selected device and package must expose
- * the DAC output. F410 has CH1 only.
+ * One object binds one DAC channel for its lifetime. SetUp() configures its
+ * analog pin, selects direct buffered output, writes zero and enables the
+ * channel. DAC1 uses PA4 and, where available, PA5. On G4 with DAC2, DAC2 CH1
+ * uses PA6. Initialize System/RCC first and verify the pin is bonded in the
+ * selected package.
  *
  * SetValue() writes a 12-bit right-aligned value: NotInit before SetUp()/after
  * DeInit(), Error for values above 4095 without changing the output, otherwise OK.
- * OK confirms the register write; analog startup/settling time depends on the
- * device and load and is not waited for by this driver.
+ * OK confirms the register write. Analog settling time depends on the device
+ * and load.
  *
  * Keep one live object per hardware channel. Copy/move are forbidden. Call
  * DeInit() explicitly before destruction; the destructor does not change hardware.
@@ -51,8 +51,8 @@
 #define DAC_MODIFY_REG MODIFY_REG
 #endif
 
-#if !defined(STM32F4) && !defined(STM32F7) && !defined(STM32G0)
-#error "DAC_Module supports STM32F4/F7/G0 only."
+#if !defined(STM32F4) && !defined(STM32F7) && !defined(STM32G0) && !defined(STM32L0) && !defined(STM32G4)
+#error "DAC_Module supports STM32F4/F7/G0/L0/G4 only."
 #elif !defined(DAC1)
 #error "DAC_Module: the selected STM32 device has no DAC."
 #else
@@ -71,6 +71,7 @@ public:
 		uintptr_t periph, clk_reg;
 		uint32_t clk_bit;
 		bool has_ch2;
+		uint8_t ch1_pin = 4, ch2_pin = 5; ///< Pin numbers on GPIOA. CH2 requires has_ch2.
 	};
 	struct _1 {
 		static constexpr Instance instance {
@@ -81,26 +82,36 @@ public:
 #endif
 #if defined(STM32G0)
 			RCC_BASE + offsetof(RCC_TypeDef, APBENR1), RCC_APBENR1_DAC1EN,
+#elif defined(STM32G4)
+			RCC_BASE + offsetof(RCC_TypeDef, AHB2ENR), RCC_AHB2ENR_DAC1EN,
 #else
 			RCC_BASE + offsetof(RCC_TypeDef, APB1ENR), RCC_APB1ENR_DACEN,
 #endif
-#if defined(STM32F4) && !defined(DAC_CHANNEL2_SUPPORT)
-			false
+#if (defined(STM32F4) || defined(STM32L0)) && !defined(DAC_CHANNEL2_SUPPORT)
+			false,
 #else
-			true
+			true,
 #endif
+			4, 5
 		};
 	};
+#if defined(STM32G4) && defined(DAC2)
+	struct _2 {
+		static constexpr Instance instance {
+			DAC2_BASE, RCC_BASE + offsetof(RCC_TypeDef, AHB2ENR), RCC_AHB2ENR_DAC2EN,
+			false, 6, 0
+		};
+	};
+#endif
 
 	/**
 	 * @brief Bind an instance/channel without accessing hardware.
-	 * @param instance DAC_Module::_1::instance.
-	 * @param channel CH1 on PA4, or CH2 on PA5 when supported.
+	 * @param instance DAC_Module::_1::instance or _2::instance on G4 with DAC2.
+	 * @param channel CH1 or CH2 as supported by the instance.
 	 * Use constinit: the channel is checked during constant initialization.
 	 */
 	constexpr explicit DAC_Module(const Instance& instance, CHANNEL channel)
-		: _instance(instance), ch(channel),
-		  out_pin(channel == CHANNEL::CH1 ? PIN(GPIOA_BASE, 4) : PIN(GPIOA_BASE, 5))
+		: _instance(instance), ch(channel)
 	{
 		if (channel != CHANNEL::CH1 && channel != CHANNEL::CH2)
 			STM32_CONFIG_ERROR("DAC: invalid channel");
@@ -116,10 +127,11 @@ public:
 
 	/**
 	 * @brief Configure buffered, direct 12-bit output, initially zero.
-	 * @return InitError for repeated setup;
-	 *         InitOK after GPIO/DAC configuration.
-	 * Preserves the other channel. No trigger, waveform, DMA or IRQ is enabled.
-	 * Reconfiguration requires DeInit(); analog startup is not waited for.
+	 * @return InitOK after setup, or InitError for repeated setup or G4 readiness timeout.
+	 * G4 uses HCLK to configure the interface and waits up to 2 ms for DACxRDY.
+	 * Call from main with SysTick running. A timeout disables the selected channel.
+	 * The other channel keeps its settings. The caller allows for analog settling.
+	 * Reconfiguration after successful setup requires DeInit().
 	 */
 	SysInitStatus SetUp();
 
@@ -150,7 +162,6 @@ private:
 protected:
 	const Instance& _instance;
 	const CHANNEL ch;
-	PIN out_pin;
 };
 
 #endif // Supported family with DAC.

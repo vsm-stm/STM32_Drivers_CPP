@@ -1,12 +1,9 @@
 #include "adc.hpp"
+#include "hardware/adc/registers.hpp"
 
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 // With a 1 ms tick, two ticks allow roughly 1..2 ms despite the starting phase.
 static constexpr uint32_t ADC_TIMEOUT_MS = 2u;
-static constexpr uint32_t CHSELR_EMPTY = 0xFFFFFFFFu;
-static constexpr uint32_t SMPSEL_ALL = 0x7FFFFu << ADC_SMPR_SMPSEL0_Pos;
-static constexpr uint32_t RUN_FIELDS = ADC_CFGR1_EXTEN | ADC_CFGR1_EXTSEL
-	| ADC_CFGR1_DMAEN | ADC_CFGR1_DMACFG | ADC_CFGR1_CONT | ADC_CFGR1_OVRMOD;
 
 bool ADC_N::Enable()
 {
@@ -15,7 +12,7 @@ bool ADC_N::Enable()
 	const uint32_t start = System::GetTick();
 	// ADEN can be ignored just after calibration; retry until ADRDY or timeout.
 	while (!(ADCx->ISR & ADC_ISR_ADRDY)) {
-		if (!(ADCx->CR & ADC_CR_ADEN)) ADC_SET_BIT(ADCx->CR, ADC_CR_ADEN);
+		if (!(ADCx->CR & ADC_CR_ADEN)) ADC_MODIFY_REG(ADCx->CR, adc_hw::CR_COMMANDS, ADC_CR_ADEN);
 		if (System::GetTick() - start >= ADC_TIMEOUT_MS) return false;
 	}
 	return true;
@@ -23,16 +20,23 @@ bool ADC_N::Enable()
 
 bool ADC_N::Disable()
 {
-	uint32_t cr = ADCx->CR;
-	if ((cr & ADC_CR_ADSTART) && !(cr & ADC_CR_ADSTP))
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADSTP);
+	adc_hw::RequestStop(ADCx);
 	if (!System::WaitBits(ADCx->CR, ADC_CR_ADSTART | ADC_CR_ADSTP, 0u, ADC_TIMEOUT_MS))
 		return false;
-	cr = ADCx->CR; // ADSTART/ADSTP have changed during the completed wait.
+	const uint32_t cr = ADCx->CR;
 	if ((cr & ADC_CR_ADEN) && !(cr & ADC_CR_ADDIS))
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADDIS);
+		ADC_MODIFY_REG(ADCx->CR, adc_hw::CR_COMMANDS, ADC_CR_ADDIS);
 	return System::WaitBits(ADCx->CR, ADC_CR_ADEN | ADC_CR_ADDIS, 0u, ADC_TIMEOUT_MS);
 }
+
+#else
+static constexpr uint32_t RUN_FIELDS = ADC_CR2_EXTEN | ADC_CR2_EXTSEL
+	| ADC_CR2_DMA | ADC_CR2_DDS | ADC_CR2_CONT;
+#endif
+
+#if defined(STM32G0)
+static constexpr uint32_t CHSELR_EMPTY = 0xFFFFFFFFu;
+static constexpr uint32_t SMPSEL_ALL = 0x7FFFFu << ADC_SMPR_SMPSEL0_Pos;
 
 bool ADC_N::WriteChselr(uint32_t chsel)
 {
@@ -65,14 +69,38 @@ bool ADC_N::SetSeqMode(bool seq)
 	_seq_mode = seq;
 	return WriteChselr(chsel);
 }
+#endif
+
+#if defined(STM32G4)
+static uint8_t adc12_owners = 0;
+#if defined(ADC345_COMMON_BASE)
+static uint8_t adc345_owners = 0;
+#endif
+
+static uint8_t& GroupOwners(uintptr_t common)
+{
+#if defined(ADC345_COMMON_BASE)
+	if (common == ADC345_COMMON_BASE) return adc345_owners;
 #else
-static constexpr uint32_t RUN_FIELDS = ADC_CR2_EXTEN | ADC_CR2_EXTSEL
-	| ADC_CR2_DMA | ADC_CR2_DDS | ADC_CR2_CONT;
+	(void)common;
+#endif
+	return adc12_owners;
+}
+
+static void ResetGroup(uint32_t mask)
+{
+	static_assert(RCC_AHB2ENR_ADC12EN == RCC_AHB2RSTR_ADC12RST);
+#if defined(ADC345_COMMON_BASE)
+	static_assert(RCC_AHB2ENR_ADC345EN == RCC_AHB2RSTR_ADC345RST);
+#endif
+	ADC_SET_BIT(RCC->AHB2RSTR, mask);
+	ADC_CLEAR_BIT(RCC->AHB2RSTR, mask);
+}
 #endif
 
 static void ClearRunFlags(ADC_TypeDef* adc)
 {
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	adc->ISR = ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR;
 #else
 	adc->SR = ~(ADC_SR_EOC | ADC_SR_OVR); // rc_w0: preserve unrelated flags.
@@ -80,36 +108,88 @@ static void ClearRunFlags(ADC_TypeDef* adc)
 }
 
 // Setup is performed once; IRQ registration is published only after hardware setup.
+#if defined(STM32L0)
+SysInitStatus ADC_N::SetUp(SMPL sampling)
+#elif defined(STM32G4)
+SysInitStatus ADC_N::SetUp()
+#else
 SysInitStatus ADC_N::SetUp(SMPL smp1, SMPL smp2)
+#endif
 {
 	if (ADCx) return SysInitStatus::InitError;
-	if (_timer && !_timer->GetPeriod())
-		return SysInitStatus::InitError;
+	if (_timer) {
+		if (!_timer->GetPeriod()) return SysInitStatus::InitError;
+#if defined(STM32L0) || defined(STM32G4)
+		if (reinterpret_cast<uintptr_t>(_timer->GetTIMx()) != TriggerTimerBase(_trigger))
+			return SysInitStatus::InitError;
+#endif
+	}
+#if defined(STM32G4)
+	uint8_t& owners = GroupOwners(_instance.common);
+	if (owners & _instance.owner_bit) return SysInitStatus::InitError;
+#endif
 	ADCx = reinterpret_cast<ADC_TypeDef*>(_instance.periph);
 	ADC_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
 	(void)*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg);
 
+#if defined(STM32G4)
+	if (!owners) {
+		ResetGroup(_instance.clk_bit);
+		auto* common = reinterpret_cast<ADC_Common_TypeDef*>(_instance.common);
+		common->CCR = ADC_CCR_CKMODE; // HCLK / 4, independent ADCs.
+	}
+	owners |= _instance.owner_bit;
+#else
 	if (ADCx == ADC1) ADC_CLEAR_BIT(ADC->CCR, (EN_VREFINT | EN_TEMP | EN_VBAT));
+#endif
 	bool ready = true;
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	ADCx->IER = 0;
 	ready = System::WaitBits(ADCx->CR, ADC_CR_ADCAL, 0u, ADC_TIMEOUT_MS) && Disable();
 	if (ready) {
+#if defined(STM32G4)
+		ADCx->CFGR = 0;
+		ADCx->CFGR2 = 0;
+		ADC_CLEAR_BIT(ADCx->CR, ADC_CR_DEEPPWD | ADC_CR_ADCALDIF);
+#else
 		ADCx->CFGR1 = 0;
+#if defined(STM32G0)
 		ADCx->CFGR2 = ADC_CFGR2_CKMODE_0; // Synchronous PCLK/2.
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADVREGEN);
+#else
+		ADCx->CFGR2 = ADC_CFGR2_CKMODE_1; // Synchronous PCLK2/4.
+#endif
+#endif
+		ADC_MODIFY_REG(ADCx->CR, adc_hw::CR_COMMANDS, ADC_CR_ADVREGEN);
 		System::Delay_ms(1);             // Regulator startup.
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADCAL);
+		ADC_MODIFY_REG(ADCx->CR, adc_hw::CR_COMMANDS, ADC_CR_ADCAL);
 		ready = System::WaitBits(ADCx->CR, ADC_CR_ADCAL, 0u, ADC_TIMEOUT_MS);
 	}
 	if (ready) {
+#if defined(STM32G0)
 		ADCx->SMPR = (static_cast<uint32_t>(smp1) << ADC_SMPR_SMP1_Pos)
 			| (static_cast<uint32_t>(smp2) << ADC_SMPR_SMP2_Pos);
-		ADCx->CFGR1 = ADC_CFGR1_CHSELRMOD;
+#elif defined(STM32L0)
+		ADCx->SMPR = static_cast<uint32_t>(sampling);
+		ADCx->CHSELR = 0;
+#else
+		ADCx->SMPR1 = 0;
+		ADCx->SMPR2 = 0;
+		ADCx->SQR1 = 0;
+		ADCx->SQR2 = 0;
+		ADCx->SQR3 = 0;
+		ADCx->SQR4 = 0;
+		ADCx->DIFSEL = 0;
+#endif
+		adc_hw::ConfigureRun(ADCx, _dma.HasSelection(), IsRepeating(),
+			_conversion == Conversion::Continuous, _trigger != Trigger::None, static_cast<uint8_t>(_trigger));
+		ready = Enable();
+#if defined(STM32G0)
 		_seq_mode = true;
 		_ascending = true;
 		_last_ch = 0;
-		ready = Enable() && WriteChselr(CHSELR_EMPTY);
+		ready = ready && WriteChselr(CHSELR_EMPTY);
+		_sequence_valid = ready;
+#endif
 	}
 #else
 	(void)smp1;
@@ -130,21 +210,14 @@ SysInitStatus ADC_N::SetUp(SMPL smp1, SMPL smp2)
 #endif
 	ClearRunFlags(ADCx);
 	if (!ready) {
-		ADC_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
-		ADCx = nullptr;
+		ReleaseHardware();
 		return SysInitStatus::InitError;
 	}
 
 	const bool enabled = NVIC_GetEnableIRQ(_instance.irqn) != 0;
 	NVIC_DisableIRQ(_instance.irqn);
 	if (IRQ_Registry::Register(_instance.irqn, this) != SysInitStatus::InitOK) {
-#if defined(STM32G0)
-		Disable();
-#else
-		ADCx->CR2 = 0;
-#endif
-		ADC_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
-		ADCx = nullptr;
+		ReleaseHardware();
 		if (enabled) NVIC_EnableIRQ(_instance.irqn);
 		return SysInitStatus::InitError;
 	}
@@ -159,6 +232,17 @@ SysInitStatus ADC_N::SetUp(SMPL smp1, SMPL smp2)
 	return SysInitStatus::InitOK;
 }
 
+#if defined(STM32L0)
+SysStatus ADC_N::AddRank(uint8_t ch)
+{
+	const uint32_t selected = ADCx->CHSELR;
+	const uint32_t bit = 1u << ch;
+	if (selected & bit) return SysStatus::Error;
+	ADCx->CHSELR = selected | bit;
+	++_ch_count;
+	return SysStatus::OK;
+}
+#else
 bool ADC_N::InSequence(uint8_t ch) const
 {
 #if defined(STM32G0)
@@ -166,6 +250,12 @@ bool ADC_N::InSequence(uint8_t ch) const
 	if (!_seq_mode) return (chsel >> ch) & 1u;
 	for (uint8_t i = 0; i < _ch_count; ++i)
 		if (((chsel >> (i * 4u)) & 0xFu) == ch) return true;
+#elif defined(STM32G4)
+	for (uint8_t i = 0; i < _ch_count; ++i) {
+		uint32_t shift;
+		const uint32_t sqr = adc_hw::RankRegister(ADCx, i, shift);
+		if (((sqr >> shift) & 0x1Fu) == ch) return true;
+	}
 #else
 	for (uint8_t i = 0; i < _ch_count; ++i) {
 		const uint32_t sqr = i < 6 ? ADCx->SQR3 : i < 12 ? ADCx->SQR2 : ADCx->SQR1;
@@ -178,6 +268,9 @@ bool ADC_N::InSequence(uint8_t ch) const
 // This helper only appends a hardware rank and its per-channel sampling field.
 SysStatus ADC_N::AddRank(uint8_t ch, CH_SMPL smpl)
 {
+#if defined(STM32G0)
+	if (!_sequence_valid) return SysStatus::Timeout;
+#endif
 	const bool present = InSequence(ch);
 #if defined(STM32G0)
 	const uint32_t sel_bit = 1u << (ADC_SMPR_SMPSEL0_Pos + ch);
@@ -187,12 +280,14 @@ SysStatus ADC_N::AddRank(uint8_t ch, CH_SMPL smpl)
 	if (!_seq_mode || ch > 14 || _ch_count >= 8) {
 		if (!_ascending || !ascending) return SysStatus::Error;
 		if ((_seq_mode && !SetSeqMode(false)) || !WriteChselr(ADCx->CHSELR | (1u << ch))) {
+			_sequence_valid = false;
 			_status = SysStatus::Timeout;
 			return SysStatus::Timeout;
 		}
 	} else {
 		const uint32_t shift = _ch_count * 4u;
 		if (!WriteChselr((ADCx->CHSELR & ~(0xFu << shift)) | (static_cast<uint32_t>(ch) << shift))) {
+			_sequence_valid = false;
 			_status = SysStatus::Timeout;
 			return SysStatus::Timeout;
 		}
@@ -204,37 +299,71 @@ SysStatus ADC_N::AddRank(uint8_t ch, CH_SMPL smpl)
 #else
 	if (_ch_count >= 16) return SysStatus::Error;
 	const uint32_t v = static_cast<uint32_t>(smpl);
+#if defined(STM32G4)
+	volatile uint32_t& smpr = ch < 10 ? ADCx->SMPR1 : ADCx->SMPR2;
+#else
 	volatile uint32_t& smpr = ch < 10 ? ADCx->SMPR2 : ADCx->SMPR1;
+#endif
 	const uint32_t shift = (ch < 10 ? ch : ch - 10u) * 3u;
 	if (present && ((smpr >> shift) & 7u) != v) return SysStatus::Error;
 	ADC_MODIFY_REG(smpr, 7u << shift, v << shift);
 	const uint8_t n = _ch_count;
+#if defined(STM32G4)
+	uint32_t rank_shift;
+	volatile uint32_t& sqr = adc_hw::RankRegister(ADCx, n, rank_shift);
+#else
 	volatile uint32_t& sqr = n < 6 ? ADCx->SQR3 : n < 12 ? ADCx->SQR2 : ADCx->SQR1;
 	const uint32_t rank_shift = (n % 6u) * 5u;
+#endif
 	ADC_MODIFY_REG(sqr, 0x1Fu << rank_shift, static_cast<uint32_t>(ch) << rank_shift);
 	ADC_MODIFY_REG(ADCx->SQR1, ADC_SQR1_L, static_cast<uint32_t>(n) << ADC_SQR1_L_Pos);
+#if !defined(STM32G4)
 	if (n) ADC_SET_BIT(ADCx->CR1, ADC_CR1_SCAN);
+#endif
 #endif
 	++_ch_count;
 	return SysStatus::OK;
 }
+#endif
 
+#if defined(STM32L0)
+SysStatus ADC_N::AddChannel(ADC_PIN pin)
+#else
 SysStatus ADC_N::AddChannel(ADC_PIN pin, CH_SMPL smpl)
+#endif
 {
 	if (!ADCx) return SysStatus::NotInit;
 	if (IsBusy()) return SysStatus::Busy;
 	if (!pin.IsValid() || pin.periph_base != reinterpret_cast<uint32_t>(ADCx))
 		return SysStatus::Error;
+#if defined(STM32L0)
+	const SysStatus result = AddRank(pin.channel);
+#else
 	const SysStatus result = AddRank(pin.channel, smpl);
+#endif
 	if (result == SysStatus::OK) pin.SetUp(PIN::TYPE::ANALOG);
 	return result;
 }
 
+#if defined(STM32L0)
+SysStatus ADC_N::AddChannel(INTERNAL in)
+#else
 SysStatus ADC_N::AddChannel(INTERNAL in, CH_SMPL smpl)
+#endif
 {
 	if (!ADCx) return SysStatus::NotInit;
 	if (IsBusy()) return SysStatus::Busy;
+#if defined(STM32G4)
+	static constexpr uint32_t enable_bits[] = { ADC_CCR_VREFEN, ADC_CCR_VSENSESEL, ADC_CCR_VBATSEL };
+	const uint8_t index = static_cast<uint8_t>(in);
+	if (index >= sizeof(_instance.internal_channels)) return SysStatus::Error;
+	const uint8_t ch = _instance.internal_channels[index];
+	if (ch == 0xFFu) return SysStatus::Error;
+	const uint32_t en = enable_bits[index];
+	auto* common = reinterpret_cast<ADC_Common_TypeDef*>(_instance.common);
+#else
 	if (ADCx != ADC1) return SysStatus::Error;
+	auto* common = ADC;
 	uint8_t ch;
 	uint32_t en;
 	switch (in) {
@@ -243,16 +372,25 @@ SysStatus ADC_N::AddChannel(INTERNAL in, CH_SMPL smpl)
 		case INTERNAL::VBAT: ch = CH_VBAT; en = EN_VBAT; break;
 		default: return SysStatus::Error;
 	}
-	if (CH_TEMP == CH_VBAT) {
-		const bool vbat = (ADC->CCR & EN_VBAT) != 0u;
+#if defined(STM32L0)
+	if (!en) return SysStatus::Error;
+#else
+	if constexpr (CH_TEMP == CH_VBAT) {
+		const bool vbat = (common->CCR & EN_VBAT) != 0u;
 		if ((in == INTERNAL::TEMP && vbat)
 			|| (in == INTERNAL::VBAT && InSequence(CH_VBAT) && !vbat))
 			return SysStatus::Error;
 	}
+#endif
+#endif
+#if defined(STM32L0)
+	const SysStatus result = AddRank(ch);
+#else
 	const SysStatus result = AddRank(ch, smpl);
+#endif
 	if (result != SysStatus::OK) return result;
-	if (!(ADC->CCR & en)) {
-		ADC_SET_BIT(ADC->CCR, en);
+	if (!(common->CCR & en)) {
+		ADC_SET_BIT(common->CCR, en);
 		System::Delay_ms(1); // Source startup, not sampling time.
 	}
 	return SysStatus::OK;
@@ -266,21 +404,31 @@ SysStatus ADC_N::ClearChannels()
 	// Also re-establish the hardware mode after an earlier CHSELR timeout.
 	if (!WriteCfgr1(ADC_CFGR1_CHSELRMOD, ADC_CFGR1_CHSELRMOD)
 		|| !WriteChselr(CHSELR_EMPTY)) {
+		_sequence_valid = false;
 		_status = SysStatus::Timeout;
 		return SysStatus::Timeout;
 	}
 	_seq_mode = true;
 	_ascending = true;
+	_sequence_valid = true;
 	_last_ch = 0;
 	ADC_CLEAR_BIT(ADCx->SMPR, SMPSEL_ALL);
+#elif defined(STM32L0)
+	ADCx->CHSELR = 0;
 #else
 	ADCx->SQR1 = 0;
 	ADCx->SQR2 = 0;
 	ADCx->SQR3 = 0;
+#if defined(STM32G4)
+	ADCx->SQR4 = 0;
+#else
 	ADC_CLEAR_BIT(ADCx->CR1, ADC_CR1_SCAN);
 #endif
+#endif
 	_ch_count = 0;
+#if !defined(STM32G4)
 	if (ADCx == ADC1) ADC_CLEAR_BIT(ADC->CCR, (EN_VREFINT | EN_TEMP | EN_VBAT));
+#endif
 	ClearRunFlags(ADCx);
 	_status = SysStatus::OK;
 	return SysStatus::OK;
@@ -306,85 +454,62 @@ SysInitStatus ADC_N::SetUpDMA()
 		return SysInitStatus::InitError;
 	}
 	_dma_tc_irq = true;
-	_dma.Enable_IRQ(DMA_Sx::IRQ::TC);
-	_dma.Enable_IRQ(DMA_Sx::IRQ::TE);
-#if defined(STM32F4) || defined(STM32F7)
-	_dma.Enable_IRQ(DMA_Sx::IRQ::DME);
-#endif
+	NVIC_EnableIRQ(irqn);
 	return SysInitStatus::InitOK;
-}
-
-bool ADC_N::SetRunMode(uint32_t bits)
-{
-#if defined(STM32G0)
-	return WriteCfgr1(RUN_FIELDS, bits);
-#else
-	const bool enabled = (ADCx->CR2 & ADC_CR2_ADON) != 0u;
-	ADC_MODIFY_REG(ADCx->CR2, RUN_FIELDS, bits | ADC_CR2_ADON);
-	if (!enabled) System::Delay_ms(1);
-	return true;
-#endif
 }
 
 SysStatus ADC_N::Start(uint16_t* buf, uint32_t len)
 {
 	if (!ADCx) return SysStatus::NotInit;
 	if (IsBusy()) return SysStatus::Busy;
+#if defined(STM32G0)
+	if (!_sequence_valid) return SysStatus::Timeout;
+#endif
+#if defined(ADC_ISR_ADRDY)
+	if (ADCx->CR & (ADC_CR_ADSTART | ADC_CR_ADSTP)) return SysStatus::Busy;
+#endif
 	if (!_ch_count) return SysStatus::Error;
-	if (_dma.HasSelection()) {
+	const bool has_dma = _dma.HasSelection();
+	const bool repeating = IsRepeating();
+	if (has_dma) {
 		if (!buf || (reinterpret_cast<uintptr_t>(buf) & 1u) || !len
-			|| len > 0xFFFFu || len % _ch_count || (!IsRepeating() && len != _ch_count)
+			|| len > 0xFFFFu || (repeating ? len % _ch_count != 0u : len != _ch_count)
 			|| (_dma_ht_irq && (len & 1u)))
 			return SysStatus::Error;
 		if (_dma.IsEnabled()) return SysStatus::Busy;
 	} else if (buf || len) return SysStatus::Error;
 	_status = SysStatus::OK; // A previously polled single capture has already ended.
 	ClearRunFlags(ADCx); // Clear an earlier EOC before enabling ADC DMA requests.
-#if defined(STM32G0)
-	uint32_t bits = _dma.HasSelection() ? ADC_CFGR1_DMAEN : 0u;
-	if (_dma.HasSelection() && IsRepeating()) bits |= ADC_CFGR1_DMACFG;
-	if (_conversion == Conversion::Continuous) {
-		bits |= ADC_CFGR1_CONT;
-		if (!_dma.HasSelection()) bits |= ADC_CFGR1_OVRMOD;
-	}
-	if (_trigger != Trigger::None)
-		bits |= ADC_CFGR1_EXTEN_0 | (static_cast<uint32_t>(_trigger) << ADC_CFGR1_EXTSEL_Pos);
-#else
-	uint32_t bits = _dma.HasSelection() ? ADC_CR2_DMA : 0u;
-	if (_dma.HasSelection() && IsRepeating()) bits |= ADC_CR2_DDS;
+#if defined(STM32F4) || defined(STM32F7)
+	uint32_t bits = has_dma ? ADC_CR2_DMA : 0u;
+	if (has_dma && repeating) bits |= ADC_CR2_DDS;
 	if (_conversion == Conversion::Continuous) bits |= ADC_CR2_CONT;
 	if (_trigger != Trigger::None)
 		bits |= static_cast<uint32_t>(_trigger) << ADC_CR2_EXTSEL_Pos;
+	const bool enabled = (ADCx->CR2 & ADC_CR2_ADON) != 0u;
+	ADC_MODIFY_REG(ADCx->CR2, RUN_FIELDS, bits | ADC_CR2_ADON);
+	if (!enabled) System::Delay_ms(1);
 #endif
-	if (!SetRunMode(bits)) {
-		_status = SysStatus::Timeout;
-		return SysStatus::Timeout;
-	}
 	_errors = 0;
-	if (_dma.HasSelection()) {
-		if (_dma.SetMemAddr(reinterpret_cast<uint32_t>(buf)) != SysStatus::OK
-			|| _dma.SetCount(len) != SysStatus::OK) return SysStatus::Error;
-		_dma.ClearFlags();
+	if (has_dma) {
+		uint32_t dma_irqs = static_cast<uint32_t>(DMA_Sx::IRQ::TE);
+#if defined(STM32F4) || defined(STM32F7)
+		dma_irqs |= static_cast<uint32_t>(DMA_Sx::IRQ::DME);
+#endif
+		if (_dma_tc_irq) dma_irqs |= static_cast<uint32_t>(DMA_Sx::IRQ::TC);
+		if (_dma_ht_irq) dma_irqs |= static_cast<uint32_t>(DMA_Sx::IRQ::HTC);
+		_dma.PrepareTransfer(reinterpret_cast<uint32_t>(buf), len, ENABLE, dma_irqs);
 #if defined(STM32F7)
 		if (_cache_policy == System::CachePolicy::Cacheable)
 			System::CacheCleanInvalidate(buf, len * sizeof(uint16_t));
+		_buf_bytes = len * sizeof(uint16_t);
 #endif
 		_buf = buf;
-		_buf_bytes = len * sizeof(uint16_t);
-		if (_dma_tc_irq || !IsRepeating()) {
-			_dma.Enable_IRQ(DMA_Sx::IRQ::TC, false);
-		} else _dma.Disable_IRQ(DMA_Sx::IRQ::TC);
-		if (_dma_ht_irq) _dma.Enable_IRQ(DMA_Sx::IRQ::HTC, false);
-		else _dma.Disable_IRQ(DMA_Sx::IRQ::HTC);
-		_dma.Enable_IRQ(DMA_Sx::IRQ::TE, false);
-#if defined(STM32F4) || defined(STM32F7)
-		_dma.Enable_IRQ(DMA_Sx::IRQ::DME, false);
-#endif
 	}
 	_status = SysStatus::Busy;
-	if (_dma.HasSelection()) _dma.Stream_EN(ENABLE);
-#if defined(STM32G0)
-	ADC_SET_BIT(ADCx->CR, ADC_CR_ADSTART);
+	if (has_dma) _dma.Stream_EN(ENABLE);
+#if defined(ADC_ISR_ADRDY)
+	ADC_MODIFY_REG(ADCx->CR, adc_hw::CR_COMMANDS, ADC_CR_ADSTART);
 #else
 	if (_trigger != Trigger::None) ADC_SET_BIT(ADCx->CR2, ADC_CR2_EXTEN_0);
 	else ADC_SET_BIT(ADCx->CR2, ADC_CR2_SWSTART);
@@ -397,7 +522,7 @@ bool ADC_N::IsBusy() const
 {
 	if (!ADCx || _status != SysStatus::Busy) return false;
 	if (_dma.HasSelection() || IsRepeating()) return true;
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	return (ADCx->CR & ADC_CR_ADSTART) != 0u;
 #else
 	return !(ADCx->SR & ADC_SR_EOC);
@@ -448,9 +573,9 @@ uint32_t ADC_N::StopDMA()
 #if defined(STM32F7)
 	if (_cache_policy == System::CachePolicy::Cacheable && !errors && !_errors)
 		System::CacheInvalidate(_buf, _buf_bytes);
+	_buf_bytes = 0;
 #endif
 	_buf = nullptr;
-	_buf_bytes = 0;
 	return errors;
 }
 
@@ -459,21 +584,15 @@ SysStatus ADC_N::Stop()
 	if (!ADCx) return SysStatus::NotInit;
 	_status = SysStatus::NotInit; // Suppress notifications while stopping in main.
 	if (_timer) _timer->Stop();
-#if defined(STM32G0)
-	const uint32_t cr = ADCx->CR;
-	if ((cr & ADC_CR_ADSTART) && !(cr & ADC_CR_ADSTP))
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADSTP);
+#if defined(ADC_ISR_ADRDY)
+	adc_hw::RequestStop(ADCx);
+	const bool stopped = System::WaitBits(ADCx->CR, ADC_CR_ADSTART | ADC_CR_ADSTP, 0u, ADC_TIMEOUT_MS);
 #else
 	ADC_CLEAR_BIT(ADCx->CR2, (ADC_CR2_ADON | RUN_FIELDS));
 #endif
 	const uint32_t errors = StopDMA() | _errors;
-#if defined(STM32G0)
-	if (!Disable()) {
-		_status = SysStatus::Timeout;
-		return SysStatus::Timeout;
-	}
-	ADC_CLEAR_BIT(ADCx->CFGR1, RUN_FIELDS);
-	if (!Enable()) {
+#if defined(ADC_ISR_ADRDY)
+	if (!stopped) {
 		_status = SysStatus::Timeout;
 		return SysStatus::Timeout;
 	}
@@ -497,7 +616,7 @@ void ADC_N::IRQ_en(IRQ irq, FunctionalState en)
 		else _dma.Disable_IRQ(source);
 		return;
 	}
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	if (en) ADC_SET_BIT(ADCx->IER, static_cast<uint32_t>(irq));
 	else ADC_CLEAR_BIT(ADCx->IER, static_cast<uint32_t>(irq));
 #else
@@ -511,10 +630,8 @@ void ADC_N::StopOnError(uint32_t errors)
 {
 	_errors = _errors | errors;
 	if (_timer) _timer->Stop();
-#if defined(STM32G0)
-	const uint32_t cr = ADCx->CR;
-	if ((cr & ADC_CR_ADSTART) && !(cr & ADC_CR_ADSTP))
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADSTP);
+#if defined(ADC_ISR_ADRDY)
+	adc_hw::RequestStop(ADCx);
 #else
 	ADC_CLEAR_BIT(ADCx->CR2, (ADC_CR2_ADON | RUN_FIELDS));
 #endif
@@ -534,7 +651,6 @@ void ADC_N::StopOnError(uint32_t errors)
 #endif
 	}
 	_buf = nullptr;
-	_buf_bytes = 0;
 	__DMB();
 	_status = SysStatus::Error;
 	OnError(_errors);
@@ -544,10 +660,11 @@ void ADC_N::StopOnError(uint32_t errors)
 void ADC_N::HandleIRQ()
 {
 	if (!ADCx) return;
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	const uint32_t sr = ADCx->ISR;
 	const uint32_t flags = sr & ADCx->IER & (ADC_ISR_EOC | ADC_ISR_EOS | ADC_ISR_OVR);
-	if (flags) ADCx->ISR = flags;
+	if (!flags) return;
+	ADCx->ISR = flags;
 	const bool eoc = (flags & ADC_ISR_EOC) != 0u;
 	const bool eos = (flags & ADC_ISR_EOS) != 0u;
 	const bool overrun = (flags & ADC_ISR_OVR) != 0u;
@@ -557,22 +674,24 @@ void ADC_N::HandleIRQ()
 	const bool eos = (sr & ADC_SR_EOC) && (cr1 & ADC_CR1_EOCIE);
 	const bool overrun = (sr & ADC_SR_OVR) && (cr1 & ADC_CR1_OVRIE);
 	const uint32_t flags = (eos ? ADC_SR_EOC : 0u) | (overrun ? ADC_SR_OVR : 0u);
-	if (flags) ADCx->SR = ~flags;
+	if (!flags) return;
+	ADCx->SR = ~flags;
 #endif
-	if (_status != SysStatus::Busy && !(_dma.HasSelection() && _status == SysStatus::OK)) return;
+	const bool dma = _dma.HasSelection();
+	if (_status != SysStatus::Busy && !(dma && _status == SysStatus::OK)) return;
 	if (_errors) return; // Await the separate DMA error-stop completion.
-	if (overrun && (_dma.HasSelection() || _conversion != Conversion::Continuous)) {
+	if (overrun && (dma || _conversion != Conversion::Continuous)) {
 		StopOnError(static_cast<uint32_t>(Error::Overrun));
 		return;
 	}
-	if (!_dma.HasSelection() && !IsRepeating()) {
-#if defined(STM32G0)
+	if (!dma && !IsRepeating()) {
+#if defined(ADC_ISR_ADRDY)
 		if (!(ADCx->CR & ADC_CR_ADSTART)) _status = SysStatus::OK;
 #else
 		if (sr & ADC_SR_EOC) _status = SysStatus::OK;
 #endif
 	}
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	if (eoc) OnEOC();
 #endif
 	if (eos) OnEOS();
@@ -580,33 +699,44 @@ void ADC_N::HandleIRQ()
 
 void ADC_N::HandleDmaIRQ()
 {
-	if (!ADCx || !_dma.HasSelection()) return;
-	if (_status != SysStatus::Busy || !_buf) {
-		// Stop/DeInit disabled the sources and still need their final flags.
-		if (_status != SysStatus::NotInit) _dma.ClearFlags();
+	// Registration guarantees DMA ownership. Stop/DeInit own flags while stopping.
+	const SysStatus status = _status;
+	if (status == SysStatus::NotInit) return;
+	const uint32_t flags = _dma.GetIRQFlags();
+	if (!flags) return;
+	if (status != SysStatus::Busy || !_buf) {
+		_dma.ClearFlags();
 		return;
 	}
-	const uint32_t flags = _dma.GetIRQFlags();
 	const uint32_t dma_errors = flags & DMA_Sx::FLAG_ERRORS;
+#if defined(ADC_ISR_ADRDY)
+	if (dma_errors) {
+		StopOnError(static_cast<uint32_t>(Error::Dma));
+		return;
+	}
+#else
 	if (dma_errors && !(_errors & static_cast<uint32_t>(Error::Dma)))
 		StopOnError(static_cast<uint32_t>(Error::Dma));
 	if (_errors) {
-#if defined(STM32F4) || defined(STM32F7)
 		// No spin: a later TC IRQ confirms software stop. Hardware TE can stop
 		// without TC. Checking EN also rejects a stale circular TC during abort.
 		if (_dma.IsEnabled()) return;
 		if (!(flags & DMA_Sx::FLAG_TC) && !(dma_errors & DMA_LISR_TEIF0)) return;
+		if (!_dma_tc_irq) _dma.Disable_IRQ(DMA_Sx::IRQ::TC);
 		_dma.ClearFlags();
 		_buf = nullptr;
+#if defined(STM32F7)
 		_buf_bytes = 0;
+#endif
 		__DMB();
 		_status = SysStatus::Error;
 		OnError(_errors);
-#endif
 		return;
 	}
+#endif
 	const bool half = _dma_ht_irq && (flags & DMA_Sx::FLAG_HT);
 	const bool complete = _dma_tc_irq && (flags & DMA_Sx::FLAG_TC);
+	if (!half && !complete) return;
 	__DMB(); // Observe completed DMA writes before accessing/notifying buffer data.
 	if (half) {
 		_dma.ClearHT_Flag();
@@ -622,9 +752,9 @@ void ADC_N::HandleDmaIRQ()
 		_dma.RequestStop(); // TC already confirms finite completion; no EN wait.
 #if defined(STM32F7)
 		if (_cache_policy == System::CachePolicy::Cacheable) System::CacheInvalidate(_buf, _buf_bytes);
+		_buf_bytes = 0;
 #endif
 		_buf = nullptr;
-		_buf_bytes = 0;
 		__DMB();
 		_status = SysStatus::OK;
 	}
@@ -643,11 +773,9 @@ void ADC_N::DeInit()
 	if (!ADCx) return;
 	_status = SysStatus::NotInit;
 	if (_timer) _timer->Stop();
-#if defined(STM32G0)
+#if defined(ADC_ISR_ADRDY)
 	ADCx->IER = 0;
-	const uint32_t cr = ADCx->CR;
-	if ((cr & ADC_CR_ADSTART) && !(cr & ADC_CR_ADSTP))
-		ADC_SET_BIT(ADCx->CR, ADC_CR_ADSTP);
+	adc_hw::RequestStop(ADCx);
 #else
 	ADCx->CR1 = 0;
 	ADCx->CR2 = 0;
@@ -666,11 +794,34 @@ void ADC_N::DeInit()
 		} else NVIC_ClearPendingIRQ(irqs[i]);
 	}
 	_dma.Release(); // Returns NotInit without MMIO if setup never acquired DMA.
+	ReleaseHardware();
+	_dma_ht_irq = false;
+	_dma_tc_irq = false;
+	_errors = 0;
+	_ch_count = 0;
+}
+
+void ADC_N::ReleaseHardware()
+{
 #if defined(STM32G0)
-	// G0 has one ADC: its reset also releases the regulator/common configuration.
 	ADC_SET_BIT(RCC->APBRSTR2, RCC_APBRSTR2_ADCRST);
 	ADC_CLEAR_BIT(RCC->APBRSTR2, RCC_APBRSTR2_ADCRST);
+#elif defined(STM32L0)
+	ADC_SET_BIT(RCC->APB2RSTR, RCC_APB2RSTR_ADCRST);
+	ADC_CLEAR_BIT(RCC->APB2RSTR, RCC_APB2RSTR_ADCRST);
+#elif defined(STM32G4)
+	uint8_t& owners = GroupOwners(_instance.common);
+	owners &= ~_instance.owner_bit;
+	if (owners) {
+		// The reset and the clock gate affect the whole group.
+		if (Disable()) ADC_MODIFY_REG(ADCx->CR, ADC_CR_ADVREGEN, ADC_CR_DEEPPWD);
+		ADCx = nullptr;
+		return;
+	}
+	ResetGroup(_instance.clk_bit);
 #else
+	ADCx->CR1 = 0;
+	ADCx->CR2 = 0;
 	ADCx->SQR1 = 0;
 	ADCx->SQR2 = 0;
 	ADCx->SQR3 = 0;
@@ -681,8 +832,4 @@ void ADC_N::DeInit()
 #endif
 	ADC_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.clk_reg), _instance.clk_bit);
 	ADCx = nullptr;
-	_dma_ht_irq = false;
-	_dma_tc_irq = false;
-	_errors = 0;
-	_ch_count = 0;
 }

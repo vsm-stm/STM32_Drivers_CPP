@@ -28,7 +28,7 @@
 - **`SetUp()`** configures the pin as an input, routes the EXTI line to the right port, enables the edge detector and registers the object in the shared [IRQ_Registry](IRQ_Registry.md).
 - Your class overrides **`OnInterrupt()`** and receives a call on every detected edge.
 
-Only the 16 external GPIO lines (EXTI0…EXTI15) are covered. Internal EXTI sources (RTC, PVD, COMP, USB wake-up…) belong to their own drivers.
+Supported families are STM32F4, F7, G0, G4 and L0. The driver covers the 16 external GPIO lines (EXTI0…EXTI15). Internal EXTI sources (RTC, PVD, COMP, USB wake-up…) belong to their own drivers.
 
 ---
 
@@ -126,15 +126,19 @@ The handler never reads GPIO, waits, allocates memory or changes the registry.
 
 Several lines share one NVIC vector:
 
-| Family | Hardware vectors for GPIO lines |
-| --- | --- |
-| F4/F7 | EXTI0…EXTI4 separately, EXTI9_5 for 5…9, EXTI15_10 for 10…15 |
-| G0 | EXTI0_1 for 0…1, EXTI2_3 for 2…3, EXTI4_15 for 4…15 |
+| Family | Hardware vectors for GPIO lines | Port selection | Pending flags |
+| --- | --- | --- | --- |
+| F4/F7 | EXTI0…EXTI4 separately, EXTI9_5 for 5…9, EXTI15_10 for 10…15 | SYSCFG EXTICR | PR |
+| G0 | EXTI0_1 for 0…1, EXTI2_3 for 2…3, EXTI4_15 for 4…15 | EXTI EXTICR | RPR1 and FPR1 |
+| G4 | EXTI0…EXTI4 separately, EXTI9_5 for 5…9, EXTI15_10 for 10…15 | SYSCFG EXTICR | PR1 |
+| L0 | EXTI0_1 for 0…1, EXTI2_3 for 2…3, EXTI4_15 for 4…15 | SYSCFG EXTICR | PR |
+
+On L0, the driver programs selector 5 for GPIOH. Use a port/pin combination that the selected MCU can route to EXTI and that is available in its package.
 
 **Capacity limit: `IRQ_MAX_SHARED` = 3 registrations per vector (default).**
 
-- On G0, at most three `EXTI_Line` objects fit on EXTI4_15; a fourth `SetUp()` returns `InitError`.
-- The same limit applies to the shared F4/F7 vectors (EXTI9_5, EXTI15_10).
+- On G0/L0, at most three `EXTI_Line` objects fit on EXTI4_15. A fourth `SetUp()` returns `InitError`.
+- The same limit applies to the shared F4/F7/G4 vectors (EXTI9_5, EXTI15_10).
 - Other handlers registered on the same vector count too.
 - The driver does not raise the limit or create its own dispatch table. To change it, edit `irq_registry_settings.hpp` and rebuild the registry and all its users (there is no CMake option).
 
@@ -142,7 +146,7 @@ Several lines share one NVIC vector:
 
 - Serialize configuration, registry and shared-register changes made from `main` with the affected EXTI interrupts.
 - Never call `SetUp()`/`DeInit()` from a callback.
-- Do not change the GPIO configuration or EXTI routing of a line that has an active owner.
+- Preserve the EXTI port selection and the GPIO input path while the line is active. For SPI slave NSS, set up EXTI first, then let SPI select the alternate function while NSS is idle. [SPI slave example](SPI.md#slave-rx--end-of-packet-on-nss-rising-edge)
 - Keep the object alive while it is registered.
 
 ---
@@ -249,6 +253,8 @@ void MaskFromMain(bool masked) { button.IRQ_en(masked ? DISABLE : ENABLE); }
 
 - [ST G0 LL EXTI](https://github.com/STMicroelectronics/stm32g0xx-hal-driver/blob/master/Inc/stm32g0xx_ll_exti.h): EXTICR layout, port selection, RPR1/FPR1 acknowledgement.
 - [ST F4 LL EXTI](https://github.com/STMicroelectronics/stm32f4xx-hal-driver/blob/master/Inc/stm32f4xx_ll_exti.h): masks, edge selection and PR acknowledgement.
+- [ST RM0440 — G4 EXTI and SYSCFG](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf)
+- [ST LL SYSCFG — L0 port selection](https://github.com/STMicroelectronics/stm32l0xx-hal-driver/blob/master/Inc/stm32l0xx_ll_system.h)
 - [Initialization.md](Initialization.md)
 - [GPIO.md](GPIO.md)
 - [IRQ_Registry.md](IRQ_Registry.md)
@@ -280,7 +286,7 @@ void MaskFromMain(bool masked) { button.IRQ_en(masked ? DISABLE : ENABLE); }
 - **`SetUp()`** настраивает вывод на вход, направляет линию EXTI на нужный порт, включает детектор фронта и регистрирует объект в общем [IRQ_Registry](IRQ_Registry.md).
 - Ваш класс переопределяет **`OnInterrupt()`** и получает вызов на каждый обнаруженный фронт.
 
-Модуль работает только с 16 внешними линиями GPIO (EXTI0…EXTI15). Внутренние источники EXTI (RTC, PVD, COMP, пробуждение USB…) относятся к своим драйверам.
+Модуль поддерживает STM32F4, F7, G0, G4 и L0 и обслуживает 16 внешних линий GPIO (EXTI0…EXTI15). Внутренние источники EXTI (RTC, PVD, COMP, пробуждение USB…) относятся к своим драйверам.
 
 ---
 
@@ -378,15 +384,19 @@ constinit Button button;
 
 Несколько линий делят один вектор NVIC:
 
-| Семейство | Аппаратные векторы для линий GPIO |
-| --- | --- |
-| F4/F7 | EXTI0…EXTI4 отдельно, EXTI9_5 для 5…9, EXTI15_10 для 10…15 |
-| G0 | EXTI0_1 для 0…1, EXTI2_3 для 2…3, EXTI4_15 для 4…15 |
+| Семейство | Аппаратные векторы для линий GPIO | Выбор порта | Флаги ожидания |
+| --- | --- | --- | --- |
+| F4/F7 | EXTI0…EXTI4 отдельно, EXTI9_5 для 5…9, EXTI15_10 для 10…15 | SYSCFG EXTICR | PR |
+| G0 | EXTI0_1 для 0…1, EXTI2_3 для 2…3, EXTI4_15 для 4…15 | EXTI EXTICR | RPR1 и FPR1 |
+| G4 | EXTI0…EXTI4 отдельно, EXTI9_5 для 5…9, EXTI15_10 для 10…15 | SYSCFG EXTICR | PR1 |
+| L0 | EXTI0_1 для 0…1, EXTI2_3 для 2…3, EXTI4_15 для 4…15 | SYSCFG EXTICR | PR |
+
+На L0 драйвер записывает код 5 для GPIOH. Приложение выбирает вывод, который доступен в корпусе и может быть подключён к EXTI на выбранном МК.
 
 **Ограничение: `IRQ_MAX_SHARED` = 3 регистрации на вектор (по умолчанию).**
 
-- На G0 на EXTI4_15 помещается не больше трёх объектов `EXTI_Line`; четвёртый `SetUp()` вернёт `InitError`.
-- То же ограничение действует для общих векторов F4/F7 (EXTI9_5, EXTI15_10).
+- На G0/L0 вектор EXTI4_15 вмещает три объекта `EXTI_Line`. Четвёртый `SetUp()` вернёт `InitError`.
+- То же ограничение действует для общих векторов F4/F7/G4 (EXTI9_5, EXTI15_10).
 - Учитываются и другие обработчики, зарегистрированные на том же векторе.
 - Драйвер сам лимит не увеличивает и своей таблицы диспетчеризации не создаёт. Чтобы изменить лимит, поправьте `irq_registry_settings.hpp` и пересоберите реестр вместе со всеми его пользователями (настройки через CMake нет).
 
@@ -394,7 +404,7 @@ constinit Button button;
 
 - Изменения конфигурации, реестра и общих регистров из `main` согласуйте с затронутыми прерываниями EXTI.
 - Не вызывайте `SetUp()`/`DeInit()` из callback.
-- Не меняйте напрямую настройку GPIO и маршрутизацию EXTI линии, у которой есть активный владелец.
+- Сохраняйте выбор порта EXTI и вход GPIO активной линии. Для NSS в режиме SPI slave сначала настройте EXTI, затем включите альтернативную функцию через SPI при неактивном NSS. [Пример SPI slave](SPI.md#slave-rx--конец-пакета-по-фронту-nss)
 - Объект должен существовать, пока он зарегистрирован.
 
 ---
@@ -501,6 +511,8 @@ void MaskFromMain(bool masked) { button.IRQ_en(masked ? DISABLE : ENABLE); }
 
 - [ST G0 LL EXTI](https://github.com/STMicroelectronics/stm32g0xx-hal-driver/blob/master/Inc/stm32g0xx_ll_exti.h): раскладка EXTICR, выбор порта, подтверждение через RPR1/FPR1.
 - [ST F4 LL EXTI](https://github.com/STMicroelectronics/stm32f4xx-hal-driver/blob/master/Inc/stm32f4xx_ll_exti.h): маски, выбор фронтов и подтверждение через PR.
+- [ST RM0440 — EXTI и SYSCFG на G4](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf)
+- [ST LL SYSCFG — выбор порта на L0](https://github.com/STMicroelectronics/stm32l0xx-hal-driver/blob/master/Inc/stm32l0xx_ll_system.h)
 - [Initialization.md](Initialization.md)
 - [GPIO.md](GPIO.md)
 - [IRQ_Registry.md](IRQ_Registry.md)
