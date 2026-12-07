@@ -302,13 +302,14 @@ RTC_cl::RtcTime RTC_cl::GetTime() const
 
 RTC_cl::RtcDate RTC_cl::GetDate() const { return DecodeDate(RTC->DR); }
 
-SysStatus RTC_cl::EnableWakeUpTimer(uint32_t counter, uint8_t clock_div)
+SysStatus RTC_cl::EnableWakeUpTimer(uint32_t counter, uint8_t clock_div, Callback callback)
 {
 	if (_owner != this) return SysStatus::NotInit;
 	if (counter > 65535 || (clock_div > 4 && clock_div != 6) || (counter == 0 && clock_div == 0b011))
 		return SysStatus::Error;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(RTC_CR_WUTE | RTC_CR_WUTIE);
+	_wakeup_callback = nullptr;
 	const bool ready = System::WaitBits(RTC_STATE, wake_ready, wake_ready, timeout_ms);
 	if (ready) {
 		RTC->WUTR = counter;
@@ -318,6 +319,8 @@ SysStatus RTC_cl::EnableWakeUpTimer(uint32_t counter, uint8_t clock_div)
 	WriteProtection(ENABLE);
 	if (!ready) return SysStatus::Timeout;
 	if (IRQ_en(IRQ_s::WUT, ENABLE) != SysInitStatus::InitOK) return SysStatus::Error;
+	_wakeup_callback = callback;
+	__DMB();
 	WriteProtection(DISABLE);
 	RTC->CR |= RTC_CR_WUTE;
 	WriteProtection(ENABLE);
@@ -329,12 +332,13 @@ SysStatus RTC_cl::DisableWakeUpTimer()
 	if (_owner != this) return SysStatus::NotInit;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(RTC_CR_WUTE | RTC_CR_WUTIE);
+	_wakeup_callback = nullptr;
 	ClearFlags(wake_flag);
 	WriteProtection(ENABLE);
 	return SysStatus::OK;
 }
 
-SysStatus RTC_cl::Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig& config)
+SysStatus RTC_cl::Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig& config, Callback callback)
 {
 	if (_owner != this) return SysStatus::NotInit;
 	if (enable && (!valid_alarm_field(config.day, 1, 31)
@@ -344,8 +348,10 @@ SysStatus RTC_cl::Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig&
 	const uint32_t arm = alarm_b ? RTC_CR_ALRBE : RTC_CR_ALRAE;
 	const uint32_t irq = alarm_b ? RTC_CR_ALRBIE : RTC_CR_ALRAIE;
 	const uint32_t flag = alarm_b ? alarm_b_flag : alarm_a_flag;
+	Callback& alarm_callback = alarm_b ? _alarm_b_callback : _alarm_a_callback;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(arm | irq);
+	alarm_callback = nullptr;
 	const uint32_t writable = alarm_b ? alarm_b_ready : alarm_a_ready;
 	if (enable && !System::WaitBits(RTC_STATE, writable, writable, timeout_ms)) {
 		WriteProtection(ENABLE);
@@ -365,26 +371,38 @@ SysStatus RTC_cl::Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig&
 	if (!enable) return SysStatus::OK;
 	if (IRQ_en(alarm_b ? IRQ_s::ALR_B : IRQ_s::ALR_A, ENABLE) != SysInitStatus::InitOK)
 		return SysStatus::Error;
+	alarm_callback = callback;
+	__DMB();
 	WriteProtection(DISABLE);
 	RTC->CR |= arm;
 	WriteProtection(ENABLE);
 	return SysStatus::OK;
 }
 
-SysStatus RTC_cl::EnableAlarm_A(FunctionalState en, const AlarmConfig& cfg) { return Alarm(false, en, cfg); }
-SysStatus RTC_cl::EnableAlarm_B(FunctionalState en, const AlarmConfig& cfg) { return Alarm(true, en, cfg); }
+SysStatus RTC_cl::EnableAlarm_A(FunctionalState enable, const AlarmConfig& config, Callback callback)
+{
+	return Alarm(false, enable, config, callback);
+}
 
-SysStatus RTC_cl::EnableTimestamp(FunctionalState enable, TimestampEdge edge)
+SysStatus RTC_cl::EnableAlarm_B(FunctionalState enable, const AlarmConfig& config, Callback callback)
+{
+	return Alarm(true, enable, config, callback);
+}
+
+SysStatus RTC_cl::EnableTimestamp(FunctionalState enable, TimestampEdge edge, TimestampCallback callback)
 {
 	if (_owner != this) return SysStatus::NotInit;
 	if (edge != TimestampEdge::Rising && edge != TimestampEdge::Falling) return SysStatus::Error;
 	WriteProtection(DISABLE);
 	RTC->CR &= ~(RTC_CR_TSE | RTC_CR_TSIE);
+	_timestamp_callback = nullptr;
 	ClearFlags(timestamp_flag | overflow_flag);
 	RTC->CR = (RTC->CR & ~RTC_CR_TSEDGE) | static_cast<uint32_t>(edge);
 	WriteProtection(ENABLE);
 	if (!enable) return SysStatus::OK;
 	if (IRQ_en(IRQ_s::TS, ENABLE) != SysInitStatus::InitOK) return SysStatus::Error;
+	_timestamp_callback = callback;
+	__DMB();
 	WriteProtection(DISABLE);
 	RTC->CR |= RTC_CR_TSE;
 	WriteProtection(ENABLE);
@@ -480,12 +498,25 @@ void RTC_cl::HandleIRQ()
 	if (pending & timestamp_flag) lines |= rtc_lines[2];
 	RTC_EXTI_PENDING = lines;
 #endif
-	if (pending & timestamp_flag) OnTimestamp(ConsumeTimestamp());
+	if (pending & timestamp_flag) {
+		const Timestamp stamp = ConsumeTimestamp();
+		if (_timestamp_callback) _timestamp_callback(stamp);
+		else OnTimestamp(stamp);
+	}
 	const uint32_t other_events = pending & (alarm_flags | wake_flag);
 	if (other_events) ClearFlags(other_events);
-	if (pending & alarm_a_flag) OnAlarmA();
-	if (pending & alarm_b_flag) OnAlarmB();
-	if (pending & wake_flag) OnWakeup();
+	if (pending & alarm_a_flag) {
+		if (_alarm_a_callback) _alarm_a_callback();
+		else OnAlarmA();
+	}
+	if (pending & alarm_b_flag) {
+		if (_alarm_b_callback) _alarm_b_callback();
+		else OnAlarmB();
+	}
+	if (pending & wake_flag) {
+		if (_wakeup_callback) _wakeup_callback();
+		else OnWakeup();
+	}
 }
 
 SysStatus RTC_cl::SetCalibration(uint16_t calm, bool calp)
@@ -548,5 +579,9 @@ void RTC_cl::DeInit()
 		if (enabled && has_handlers) NVIC_EnableIRQ(vector);
 	}
 	_registered = 0;
+	_wakeup_callback = nullptr;
+	_alarm_a_callback = nullptr;
+	_alarm_b_callback = nullptr;
+	_timestamp_callback = nullptr;
 	_owner = nullptr;
 }

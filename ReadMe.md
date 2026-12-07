@@ -836,19 +836,15 @@ if (ws.SetUp(800000, nullptr, 80) == SysInitStatus::InitOK
 
 **Files:** `src/rtc.hpp`, `src/rtc.cpp` · **Details:** [RTC.md](RTC.md)
 
-`RTC_cl` supports F4/F7/G0/L0/G4. Override `OnWakeup`, `OnAlarmA`, `OnAlarmB` and `OnTimestamp(const Timestamp&)` in a subclass. Configure from `main` after System/RCC; callbacks never wait or change registrations.
+`RTC_cl` supports F4/F7/G0/L0/G4. Pass event callbacks to `EnableWakeUpTimer`, `EnableAlarm_A/B` and `EnableTimestamp`. Configure from `main` after System/RCC. Callbacks run in the IRQ, where they must avoid waits and changes to IRQ registrations.
 
 ```cpp
-class Clock : public RTC_cl {
-protected:
-    void OnWakeup() override { /* notify main */ }
-};
-static Clock clock;
+static RTC_cl clock;
 if (clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255) == SysInitStatus::InitOK) {   // 1 Hz calendar
     // Set the calendar only when the application really changes the time:
     // clock.SetTime({14, 25, 0});
     // clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
-    clock.EnableWakeUpTimer(1);   // (1 + 1) / 1 Hz = 2 seconds
+    clock.EnableWakeUpTimer(1, 0b100, [] { /* notify main */ });
 }
 RTC_cl::RtcTime time;
 RTC_cl::RtcDate date;
@@ -1813,19 +1809,15 @@ if (ws.SetUp(800000, nullptr, 80) == SysInitStatus::InitOK
 
 **Файлы:** `src/rtc.hpp`, `src/rtc.cpp` · **Подробнее:** [RTC.md](RTC.md)
 
-`RTC_cl` поддерживает F4/F7/G0/L0/G4. Переопределите `OnWakeup`, `OnAlarmA`, `OnAlarmB` и `OnTimestamp(const Timestamp&)` в наследнике. Настраивайте из `main` после System/RCC; callback ничего не ждут и не меняют регистрации.
+`RTC_cl` поддерживает F4/F7/G0/L0/G4. Передайте функции событий в `EnableWakeUpTimer`, `EnableAlarm_A/B` и `EnableTimestamp`. Настраивайте из `main` после System/RCC. Обработчики выполняются в прерывании, где нельзя ждать или менять регистрацию IRQ.
 
 ```cpp
-class Clock : public RTC_cl {
-protected:
-    void OnWakeup() override { /* уведомить main */ }
-};
-static Clock clock;
+static RTC_cl clock;
 if (clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255) == SysInitStatus::InitOK) {   // календарь 1 Гц
     // Устанавливайте календарь, только когда приложение действительно меняет время:
     // clock.SetTime({14, 25, 0});
     // clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
-    clock.EnableWakeUpTimer(1);   // (1 + 1) / 1 Гц = 2 секунды
+    clock.EnableWakeUpTimer(1, 0b100, [] { /* уведомить main */ });
 }
 RTC_cl::RtcTime time;
 RTC_cl::RtcDate date;

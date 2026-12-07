@@ -32,7 +32,15 @@
 - two alarms (A and B);
 - timestamp capture on an external edge.
 
-Events arrive through protected virtual callbacks (`OnWakeup`, `OnAlarmA`, `OnAlarmB`, `OnTimestamp`) that you override in a derived class — the same pattern as USART.
+Pass the callback as the last argument to `EnableWakeUpTimer`, `EnableAlarm_A/B` or `EnableTimestamp`. The driver calls it from the IRQ after acknowledging the event. Without a callback, the driver calls the corresponding virtual `OnWakeup`, `OnAlarmA`, `OnAlarmB` or `OnTimestamp` hook.
+
+```cpp
+clock.EnableWakeUpTimer(0, 0b100, OnSecond);
+clock.EnableAlarm_A(ENABLE, alarm, OnDailyAlarm);
+clock.EnableTimestamp(ENABLE, RTC_cl::TimestampEdge::Rising, OnCapture);
+```
+
+`OnSecond` and `OnDailyAlarm` have signature `void()`. `OnCapture` takes `const RTC_cl::Timestamp&`. Rearming an event sets its callback from the new call. Disabling the event or calling `DeInit()` clears it. Masking only the interrupt via `IRQ_en()` retains the callback.
 
 **Ownership rules:**
 
@@ -140,7 +148,7 @@ Codes 101/111 are rejected. With code 011 (RTCCLK/2) the counter must be at leas
 
 **`EnableWakeUpTimer()`:** disables WUTE/WUTIE, waits for WUTWF (≤ 1000 ms), writes the configuration, clears old flags, then registers and enables the event. On timeout or registration failure the timer stays off. Returns `SysStatus`.
 
-`DisableWakeUpTimer()` does not wait. `OnWakeup()` is called after the flag is acknowledged.
+`DisableWakeUpTimer()` does not wait. The WakeUp callback runs after the flag is acknowledged.
 
 ---
 
@@ -166,7 +174,7 @@ clock.EnableAlarm_B(ENABLE, alarm);   // Alarm B has the same interface
 
 > The default (all fields `Ignore`) is **not** "alarm off" — it matches every second.
 
-**`EnableAlarm_A/B()`:** disables the alarm (ALRxE/ALRxIE), waits for ALRxWF (≤ 1000 ms), clears the old flag and enables only after a successful registration. Notifications: `OnAlarmA()`/`OnAlarmB()`.
+**`EnableAlarm_A/B()`:** disables the alarm (ALRxE/ALRxIE), waits for ALRxWF (≤ 1000 ms), clears the old flag and enables only after a successful registration. Each alarm has its own callback.
 
 ---
 
@@ -190,7 +198,7 @@ clock.EnableTimestamp(DISABLE);
 - The **RTC_TS pin** (usually PC13), its availability in your package and alternate routing are the application's job. This is not GPIO EXTI; internal TAMP events are not configured.
 - Use **either** polling **or** the interrupt for a given capture, not both.
 
-**How a capture is read:** TSTR/TSDR/TSSSR are read before clearing TSF. The driver checks TSOVF after clearing TSF, then clears TSOVF if present. The interrupt passes the resulting snapshot to `OnTimestamp()`:
+**How a capture is read:** TSTR/TSDR/TSSSR are read before clearing TSF. The driver checks TSOVF after clearing TSF, then clears TSOVF if present. The interrupt passes the snapshot to the Timestamp callback.
 
 - the reference is valid only during the call — copy it if you need it later;
 - no need to re-read the registers in the callback.
@@ -269,7 +277,7 @@ clock.EnableCOE(false);
 | Old API | New API |
 | --- | --- |
 | static functions | an `RTC_cl` object |
-| function-pointer arguments for WUT/Alarm | overridden callbacks in a derived class |
+| function-pointer arguments for WUT/Alarm | optional callback arguments on the `RTC_cl` instance |
 | `void` configuration methods | methods return a status |
 
 - The source/calendar are **not** reset on every start-up; a source change follows the explicit backup-domain reset policy (section 2).
@@ -453,7 +461,15 @@ void ReadCoherent() {
 - два будильника (A и B);
 - захват метки времени (timestamp) по внешнему фронту.
 
-События приходят через protected virtual callback (`OnWakeup`, `OnAlarmA`, `OnAlarmB`, `OnTimestamp`), которые вы переопределяете в наследнике — как в USART.
+Передайте функцию последним аргументом в `EnableWakeUpTimer`, `EnableAlarm_A/B` или `EnableTimestamp`. Драйвер вызывает её из прерывания после подтверждения события. Если функция не передана, драйвер вызывает соответствующий виртуальный метод `OnWakeup`, `OnAlarmA`, `OnAlarmB` или `OnTimestamp`.
+
+```cpp
+clock.EnableWakeUpTimer(0, 0b100, OnSecond);
+clock.EnableAlarm_A(ENABLE, alarm, OnDailyAlarm);
+clock.EnableTimestamp(ENABLE, RTC_cl::TimestampEdge::Rising, OnCapture);
+```
+
+`OnSecond` и `OnDailyAlarm` имеют сигнатуру `void()`. `OnCapture` принимает `const RTC_cl::Timestamp&`. При повторной настройке события берётся функция из нового вызова. Отключение события или `DeInit()` сбрасывает её. Маскирование только прерывания через `IRQ_en()` сохраняет функцию.
 
 **Правила владения:**
 
@@ -588,7 +604,7 @@ clock.DisableWakeUpTimer();
 
 **`EnableWakeUpTimer()`:** отключает WUTE/WUTIE, ждёт WUTWF (≤ 1000 мс), записывает параметры, сбрасывает старые флаги, затем регистрирует и включает событие. При таймауте или ошибке регистрации таймер остаётся выключенным. Возвращает `SysStatus`.
 
-`DisableWakeUpTimer()` не ждёт. `OnWakeup()` вызывается после сброса флага.
+`DisableWakeUpTimer()` не ждёт. Обработчик WakeUp вызывается после сброса флага.
 
 ---
 
@@ -615,7 +631,7 @@ clock.EnableAlarm_B(ENABLE, alarm);
 
 > Конфигурация по умолчанию (все поля `Ignore`) — это **не** выключенный будильник: она срабатывает каждую секунду.
 
-**`EnableAlarm_A/B()`:** выключает будильник (ALRxE/ALRxIE), ждёт ALRxWF (≤ 1000 мс), сбрасывает старый флаг и включает только после успешной регистрации. Уведомления: `OnAlarmA()`/`OnAlarmB()`.
+**`EnableAlarm_A/B()`:** выключает будильник (ALRxE/ALRxIE), ждёт ALRxWF (≤ 1000 мс), сбрасывает старый флаг и включает только после успешной регистрации. У каждого будильника своя функция обратного вызова.
 
 ---
 
@@ -638,7 +654,7 @@ clock.EnableTimestamp(DISABLE);
 - **Вывод RTC_TS** (обычно PC13), его наличие в корпусе и альтернативную маршрутизацию готовит приложение. Это не GPIO EXTI; внутренние события TAMP не настраиваются.
 - Для одного захвата используйте **либо** опрос, **либо** прерывание, не оба сразу.
 
-**Как читается захват:** TSTR/TSDR/TSSSR читаются до сброса TSF. После сброса TSF драйвер проверяет TSOVF и сбрасывает его, если было переполнение. Прерывание передаёт снимок в `OnTimestamp()`:
+**Как читается захват:** TSTR/TSDR/TSSSR читаются до сброса TSF. После сброса TSF драйвер проверяет TSOVF и сбрасывает его, если было переполнение. Прерывание передаёт снимок в обработчик Timestamp.
 
 - ссылка действительна только во время вызова — скопируйте данные, если они нужны позже;
 - повторно читать регистры из callback не нужно.
@@ -717,7 +733,7 @@ clock.EnableCOE(false);
 | Старый API | Новый API |
 | --- | --- |
 | статические функции | объект `RTC_cl` |
-| аргументы-функции для WUT/Alarm | переопределённые callback в наследнике |
+| аргументы-функции для WUT/Alarm | необязательные аргументы методов экземпляра `RTC_cl` |
 | методы настройки без результата | методы возвращают статус |
 
 - Источник и календарь **не** сбрасываются при каждом запуске; смена источника следует явной политике сброса backup-домена (раздел 2). Без `DeInit()` объект не перенастраивается.

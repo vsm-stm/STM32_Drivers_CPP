@@ -1,6 +1,6 @@
 /**
  * @file rtc.hpp
- * @brief Calendar RTC for STM32F4/F7/G0/L0/G4, callbacks through inheritance.
+ * @brief Calendar RTC for STM32F4/F7/G0/L0/G4 with IRQ event callbacks.
  *
  * One object owns RTC after SetUp. Repeat setup is an error until DeInit.
  * Configuration runs in main with a working SysTick. IRQ callbacks must not
@@ -9,16 +9,11 @@
  * DeInit releases events/IRQs but keeps the calendar running.
  *
  * Example (after System/RCC initialization):
- *   class Clock : public RTC_cl {
- *   protected:
- *       void OnWakeup() override {} // Notify main here.
- *       void OnTimestamp(const Timestamp& stamp) override {} // Copy if needed.
- *   };
- *   static Clock clock;
+ *   static RTC_cl clock;
  *   clock.SetUp(RTC_cl::CLK_Source::LSE, 127, 255);
  *   clock.SetTime({14, 25, 0});
  *   clock.SetDate({26, 5, 22}, RTC_cl::WeekDay::Thursday);
- *   clock.EnableWakeUpTimer(1); // Every two seconds with 1 Hz calendar.
+ *   clock.EnableWakeUpTimer(1, 0b100, [] {}); // Notify main inside the callback.
  */
 #ifndef RTC_HPP_
 #define RTC_HPP_
@@ -69,6 +64,8 @@ public:
 		uint32_t sub_seconds; ///< Downcounter value, not milliseconds.
 		bool overflow; ///< Another edge arrived before the previous capture was consumed.
 	};
+	using Callback = void (*)();
+	using TimestampCallback = void (*)(const Timestamp&);
 	enum class Alarm_Masks { Care = 0, Ignore = 1 };
 	struct AlarmField { uint8_t val = 0; Alarm_Masks mask = Alarm_Masks::Ignore; };
 	/**
@@ -127,20 +124,25 @@ public:
 	 * The RTCCLK/2 selection (011) requires a nonzero counter.
 	 * With a 1 Hz calendar, EnableWakeUpTimer(1, 0b100) gives two seconds.
 	 * Rearm disables WUTE/WUTIE, waits WUTWF, clears stale WUTF, then arms.
+	 * @param callback Optional IRQ callback after acknowledgement. Null uses OnWakeup().
 	 */
-	SysStatus EnableWakeUpTimer(uint32_t counter = 0, uint8_t clock_div = 0b100);
+	SysStatus EnableWakeUpTimer(uint32_t counter = 0, uint8_t clock_div = 0b100,
+		Callback callback = nullptr);
 	SysStatus DisableWakeUpTimer(); ///< Stop without waiting; main only.
-	/// Arm/disarm alarm, clear stale flag, bound the write-ready wait.
-	SysStatus EnableAlarm_A(FunctionalState enable, const AlarmConfig& config = kNoAlarm);
-	SysStatus EnableAlarm_B(FunctionalState enable, const AlarmConfig& config = kNoAlarm);
+	/// Arm/disarm alarm. Callback runs after acknowledgement. Null uses the virtual hook.
+	SysStatus EnableAlarm_A(FunctionalState enable, const AlarmConfig& config = kNoAlarm,
+		Callback callback = nullptr);
+	SysStatus EnableAlarm_B(FunctionalState enable, const AlarmConfig& config = kNoAlarm,
+		Callback callback = nullptr);
 
 	/** Timestamp on currently selected RTC_TS input (normally PC13).
 	 * Application prepares physical input and any alternate TS routing.
 	 * IRQ enabled automatically; IRQ_en(TS, DISABLE) selects polling instead.
-	 * Captured values are read before clearing TSF; OnTimestamp receives the
-	 * snapshot after acknowledgement, so callbacks cannot read TSTR/TSDR again.
+	 * The callback receives the snapshot after acknowledgement. Null uses
+	 * OnTimestamp(). The reference is valid only for the duration of the call.
 	 */
-	SysStatus EnableTimestamp(FunctionalState enable, TimestampEdge edge = TimestampEdge::Rising);
+	SysStatus EnableTimestamp(FunctionalState enable, TimestampEdge edge = TimestampEdge::Rising,
+		TimestampCallback callback = nullptr);
 	/// Poll capture: Busy if no TSF; read before clearing TSF/TSOVF.
 	SysStatus GetTimestamp(Timestamp& stamp);
 
@@ -176,7 +178,7 @@ public:
 	}
 
 protected:
-	/// IRQ notifications: no waits, registry changes or configuration here.
+	/// IRQ notifications when no callback was supplied. No waits or configuration here.
 	virtual void OnWakeup() {}
 	virtual void OnAlarmA() {}
 	virtual void OnAlarmB() {}
@@ -185,6 +187,10 @@ protected:
 private:
 	static RTC_cl* _owner;
 	uint8_t _registered = 0; ///< Own EXTI routes, independent of NVIC state.
+	Callback _wakeup_callback = nullptr;
+	Callback _alarm_a_callback = nullptr;
+	Callback _alarm_b_callback = nullptr;
+	TimestampCallback _timestamp_callback = nullptr;
 	bool EnterInit(); ///< Unlock WPR, enter INIT; on failure exit INIT and relock.
 	bool ExitInit(); ///< Exit INIT, sync shadows, lock WPR.
 	static bool Sync();
@@ -192,6 +198,6 @@ private:
 	static Timestamp ConsumeTimestamp();
 	static RtcTime DecodeTime(uint32_t value);
 	static RtcDate DecodeDate(uint32_t value);
-	SysStatus Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig& config);
+	SysStatus Alarm(bool alarm_b, FunctionalState enable, const AlarmConfig& config, Callback callback);
 };
 #endif // RTC_HPP_
