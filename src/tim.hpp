@@ -276,6 +276,20 @@ public:
 	SysInitStatus SetUp(uint32_t freq, void (*cb)(void) = nullptr, uint32_t arr = 0);
 
 	/**
+	 * @brief Configure a periodic Update interrupt using milliseconds; Start is explicit.
+	 * @param period_ms Requested Update period in milliseconds; must be nonzero.
+	 * @param cb Update IRQ callback; nullptr leaves Update IRQ disabled.
+	 * @param arr Period in CNT ticks, register ARR=arr-1; 0 selects it automatically.
+	 * Call instead of SetUp. Uses 64-bit timer-clock arithmetic, without converting
+	 * the period to integer Hz. Integer dividers can make the actual period shorter.
+	 * Invalid period/dividers, repeated setup or initialization failure return InitError.
+	 * @code
+	 * if (timer.SetUp_ms(6000, &OnTimer) == SysInitStatus::InitOK) timer.Start();
+	 * @endcode
+	 */
+	SysInitStatus SetUp_ms(uint32_t period_ms, void (*cb)(void) = nullptr, uint32_t arr = 0);
+
+	/**
 	 * @brief Whole-timer quadrature reader, on constructor-bound CH1 and CH2.
 	 * Call instead of SetUp. No DMA, IRQ, software accumulation or auto-start.
 	 * period is mandatory, ARR=period-1; Count reads CNT without sign conversion.

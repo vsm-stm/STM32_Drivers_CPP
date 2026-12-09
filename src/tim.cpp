@@ -93,6 +93,33 @@ SysInitStatus TIM::SetUp(uint32_t freq, void (*cb)(void), uint32_t arr)
 	return SysInitStatus::InitOK;
 }
 
+SysInitStatus TIM::SetUp_ms(uint32_t period_ms, void (*cb)(void), uint32_t arr)
+{
+	// Use timer-clock ticks directly: integer Hz cannot represent long periods.
+	const uint64_t ticks = uint64_t(*_instance.bus_clk) * period_ms / 1000u;
+	const uint64_t max_period = uint64_t(_instance.arr_max) + 1u;
+	if (!ticks || (arr && arr - 1u > _instance.arr_max))
+		return SysInitStatus::InitError;
+	const uint64_t divider = arr ? ticks / arr : (ticks - 1u) / max_period + 1u;
+	if (!divider || divider > 0x10000u) return SysInitStatus::InitError;
+	const uint64_t period = arr ? arr : ticks / divider;
+	if (!period || period > max_period) return SysInitStatus::InitError;
+
+	SysInitStatus s = Init();
+	if (s != SysInitStatus::InitOK) return s;
+	TIMx->PSC = static_cast<uint32_t>(divider - 1u);
+	TIMx->ARR = static_cast<uint32_t>(period - 1u);
+	// Load PSC before Start without raising an Update IRQ/DMA request.
+	TIM_SET_BIT(TIMx->CR1, TIM_CR1_URS);
+	TIMx->EGR = TIM_EGR_UG;
+	TIMx->SR = 0;
+	TIM_CLEAR_BIT(TIMx->CR1, TIM_CR1_URS);
+	_period_explicit = arr != 0;
+	_update_cb = cb;
+	if (cb) TIM_SET_BIT(TIMx->DIER, TIM_DIER_UIE);
+	return SysInitStatus::InitOK;
+}
+
 SysStatus TIM::SetFreq(uint32_t hz)
 {
 	if (!TIMx) return SysStatus::NotInit;
