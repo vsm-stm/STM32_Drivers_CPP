@@ -1,4 +1,5 @@
 #include "Modbus-slave.hpp"
+#include "crc16.h"
 
 SysInitStatus ModbusRTU_Slave::SetUp(FrameFormat format){
 	SysInitStatus status = USART::SetUp(USART::FIFO::NO, USART::FIFO_TH::NO,
@@ -36,7 +37,7 @@ void ModbusRTU_Slave::Rx_Process(){
 			return;
 		}
 
-		uint16_t rx_crc = CalculateCRC16(rx_buffer, data_len - 2);
+		uint16_t rx_crc = crc16_modbus(rx_buffer, data_len - 2);
 		const uint16_t data_crc = static_cast<uint16_t>(rx_buffer[data_len - 2])
 			| (static_cast<uint16_t>(rx_buffer[data_len - 1]) << 8);
 		if(rx_crc == data_crc)
@@ -70,7 +71,7 @@ SysStatus ModbusRTU_Slave::SendData(uint32_t len){
 	if (tx_buffer_status != TxBuffStatus::OnFill || len == 0 || len > sizeof(tx_buffer) - 2)
 		return SysStatus::Error;
 
-	uint16_t tx_crc = CalculateCRC16(tx_buffer, len);
+	uint16_t tx_crc = crc16_modbus(tx_buffer, len);
 	tx_buffer[len] = static_cast<uint8_t>(tx_crc);
 	tx_buffer[len + 1] = static_cast<uint8_t>(tx_crc >> 8);
 
@@ -106,14 +107,4 @@ void ModbusRTU_Slave::OnError(uint32_t errors)
 		rs_DE = 0;
 		tx_buffer_status = TxBuffStatus::Free;
 	}
-}
-
-uint16_t ModbusRTU_Slave::CalculateCRC16(uint8_t* data, uint32_t len)
-{
-	uint16_t crc = 0xFFFF;
-	for (uint16_t i = 0; i < len; i++)
-	{
-		crc = (uint16_t)((crc << 8) ^ CRC16_table[(crc >> 8) ^ data[i]]);
-	}
-	return __builtin_bswap16(crc);
 }

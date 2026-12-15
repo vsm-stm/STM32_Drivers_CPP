@@ -84,24 +84,30 @@ bool WaitPower(bool overdrive)
 
 // Enable only the oscillator required by the prepared source. LSE temporarily
 // unlocks backup-domain writes and restores the previous DBP permission.
-bool EnableSource(ClockSystem::SystemClockSource source, bool use_hse)
+bool EnableSource(const Prepared& config, ClockSystem::HSEMode hse_mode)
 {
-	if (use_hse) {
+	if (config.hse != 0U) {
+		const uint32_t bypass = hse_mode == ClockSystem::HSEMode::Bypass ? RCC_CR_HSEBYP : 0U;
+		// HSEBYP is writable only while HSE is off. Keep a matching bootloader clock running.
+		if ((RCC->CR & RCC_CR_HSEBYP) != bypass) {
+			if (RCC->CR & (RCC_CR_HSEON | RCC_CR_HSERDY)) return false;
+			RCC->CR = (RCC->CR & ~RCC_CR_HSEBYP) | bypass;
+		}
 		RCC->CR |= RCC_CR_HSEON;
 		return System::WaitBits(RCC->CR, RCC_CR_HSERDY, RCC_CR_HSERDY, HSE_TIMEOUT_MS);
 	}
 #if defined(STM32L0)
-	if (source == ClockSystem::SystemClockSource::MSI) {
+	if (config.source == ClockSystem::SystemClockSource::MSI) {
 		RCC->CR |= RCC_CR_MSION;
 		return System::WaitBits(RCC->CR, RCC_CR_MSIRDY, RCC_CR_MSIRDY, MSI_TIMEOUT_MS);
 	}
 #endif
 #if defined(STM32G0)
-	if (source == ClockSystem::SystemClockSource::LSI) {
+	if (config.source == ClockSystem::SystemClockSource::LSI) {
 		RCC->CSR |= RCC_CSR_LSION;
 		return System::WaitBits(RCC->CSR, RCC_CSR_LSIRDY, RCC_CSR_LSIRDY, LSI_TIMEOUT_MS);
 	}
-	if (source == ClockSystem::SystemClockSource::LSE) {
+	if (config.source == ClockSystem::SystemClockSource::LSE) {
 		RCC->APBENR1 |= RCC_APBENR1_PWREN;
 		(void)RCC->APBENR1;
 		const bool was_unlocked = (PWR->CR1 & PWR_CR1_DBP) != 0U;
@@ -115,8 +121,6 @@ bool EnableSource(ClockSystem::SystemClockSource source, bool use_hse)
 		if (!was_unlocked) PWR->CR1 &= ~PWR_CR1_DBP;
 		return ready;
 	}
-#else
-	(void)source;
 #endif
 #if defined(STM32L0)
 	// L0 starts from MSI. Enable HSI for direct SYSCLK or the PLL input.
@@ -137,14 +141,14 @@ bool EnableSource(ClockSystem::SystemClockSource source, bool use_hse)
  * the final HCLK before any later timed wait. TIMPRE is forced to the x1/x2
  * rule used by Prepare(), so the published timer clocks match hardware.
  */
-SysInitStatus ClockSystem::Apply(const Prepared& config)
+SysInitStatus ClockSystem::Apply(const Prepared& config, HSEMode hse_mode)
 {
 	using namespace RCCDefs;
 	// One attempt per reset, shared by every Init<config>() specialization.
 	if (init_started) return SysInitStatus::InitError;
 	init_started = true;
 
-	if (!EnableSource(config.source, config.hse != 0U)) return SysInitStatus::InitError;
+	if (!EnableSource(config, hse_mode)) return SysInitStatus::InitError;
 #if defined(STM32L0)
 	// Also stop an unused inherited PLL before lowering its allowed VCO voltage range.
 	{

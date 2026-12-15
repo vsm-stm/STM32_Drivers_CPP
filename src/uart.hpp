@@ -733,6 +733,14 @@ public:
 	SysStatus Receive_DMA(uint8_t* data, uint32_t len);
 
 	/**
+	 * @brief Discard an active Receive_IRQ or Receive_DMA from main.
+	 * Stops only RX, waits for DMA EN=0 and keeps setup/IRQ registrations.
+	 * No callback or partial packet. A previously completed packet is preserved.
+	 * Serialize other operations on this object until the call returns.
+	 */
+	void AbortRx();
+
+	/**
 	 * @brief Whether an asynchronous packet has been completed successfully.
 	 * Not a blocking Receive() result. Error paths do not publish ready.
 	 * The next Receive or ClearDataReceivedFlag() clears it.

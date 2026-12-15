@@ -1,4 +1,4 @@
-# Modbus / ModbusRTU_Slave — Detailed Description
+# Modbus RTU — Slave and Master
 
 *[English](#english) · [Русский](#русский)*
 
@@ -15,7 +15,8 @@
 5. [Reply Buffer, CRC and Physical Completion](#5-reply-buffer-crc-and-physical-completion)
 6. [Usage Examples](#6-usage-examples)
 7. [Edge Cases](#7-edge-cases)
-8. [See Also](#see-also)
+8. [Modbus RTU Master](#8-modbus-rtu-master)
+9. [See Also](#see-also)
 
 ---
 
@@ -120,6 +121,8 @@ Count and cache handover details: [UART.md](UART.md).
 ---
 
 ## 5. Reply Buffer, CRC and Physical Completion
+
+Master and Slave share [`crc16_modbus(data, len)`](crc/crc16.h). The `MODBUS` module pulls in `CRC16` automatically. For standalone use, select `CRC16` or compile `crc/crc16.c` directly. By default, one lookup per byte uses a 512-byte table in Flash. Add `crc16_modbus_runtime` to `defines` in `project.json` for bitwise calculation without the table. The check value for `123456789` is `0x4B37` (wire bytes `37 4B`).
 
 **Sending a reply:**
 
@@ -263,6 +266,89 @@ void Poll() { slave.Rx_Process(); }
 
 ---
 
+## 8. Modbus RTU Master
+
+[ModbusRTU_Master](Interfaces/Modbus-master.hpp) accepts one unicast request at a time. The existing CMake module still builds the slave only. The master uses USART TX/RX DMA and an optional shared DE and active-low RE pin. Pass a free-running millisecond counter callable from IRQ and main. Call `SetUp()` once after System and RCC initialization. Keep the object in DMA-accessible RAM.
+
+| Request | Function | Data |
+| --- | --- | --- |
+| `Read(slave, address, count, values, timeout_ms)` | 0x03 | 1–125 holding registers |
+| `Read(slave, address, count, values, timeout_ms, Master::ReadType::Input)` | 0x04 | 1–125 input registers |
+| `WriteSingleRegister(slave, address, value, timeout_ms)` | 0x06 | One word |
+| `WriteMultipleRegisters(slave, address, count, values, timeout_ms)` | 0x10 | 1–123 words |
+
+Use slave IDs 1–247, zero-based 16-bit addresses and a nonzero response timeout. A range must end at or below 65535. `SysStatus::OK` means the request started. Rejected calls preserve the previous result. Writes copy the input before returning. Keep the read destination valid until completion. Only a verified reply updates it.
+
+`Process()` runs independently in main. DMA completion enables USART TC. At TC the master releases DE, starts timing and arms RX. IDLE ends a frame. The receive IRQ records the time, so a delayed poll can still accept an on-time reply. At or beyond the deadline the result is `Timeout`. An unfinished receive is discarded with `AbortRx()`. The response timeout excludes transmission. IRQ and DMA handlers for a port must not preempt each other.
+
+`GetResult()` returns a snapshot with status, function, slave, address, count and exception_code. The status starts at `Idle`, becomes `Busy` and holds `OK`, `Timeout`, `CRC_Error`, `UART_Error`, `InvalidResponse` or `Exception` until the next accepted request. Inspect `exception_code` for `Exception`. An unexpected address, function, length or write echo ends the request with `InvalidResponse` after CRC validation.
+
+The application owns the inter-frame delay and retries. IDLE can split a frame with internal pauses. The master does not enforce t1.5 or t3.5. After a timeout, allow for late replies before repeating a request. RTU has no transaction ID. See the [function definitions](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf) and [serial line guide](https://www.modbus.org/file/secure/modbusoverserial.pdf).
+
+### Application FSM
+
+The [MAX300 example](https://inomaxtechnology.ru/upload/iblock/ec6/_-_-INOMAX-_-MAX300_V25R_2024.pdf#page=48) uses slave 1 at 19200 baud and a 10 ms application delay. The outer FSM sends, waits and parses. The inner step alternates between raw output frequency and drive status. It repeats the same read on failure. Only this FSM submits requests. `RunLoop` receives an initialized master.
+
+```cpp
+#include "Modbus-master.hpp"
+
+using Master = ModbusRTU_Master;
+enum class State { SendCommand, Wait, Parse };
+enum class Step { Frequency, DriveStatus };
+
+struct PollDrive {
+    State state = State::SendCommand;
+    Step step = Step::Frequency;
+    uint32_t last_ms = 0;
+    uint16_t word = 0, frequency = 0, drive_status = 0;
+    SysStatus start = SysStatus::NotInit;
+    Master::Result last{};
+
+    void Run(Master& bus, uint32_t now)
+    {
+        switch (state) {
+        case State::SendCommand:
+            if (now - last_ms < 10) return;
+            start = bus.Read(1, step == Step::Frequency ? 221 : 240, 1, &word, 100);
+            if (start == SysStatus::OK) state = State::Wait;
+            else last_ms = now;
+            break;
+
+        case State::Wait:
+            last = bus.GetResult();
+            if (last.status != Master::Status::Busy) state = State::Parse;
+            break;
+
+        case State::Parse:
+            if (last.status == Master::Status::OK) {
+                if (step == Step::Frequency) {
+                    frequency = word;
+                    step = Step::DriveStatus;
+                } else {
+                    drive_status = word;
+                    step = Step::Frequency;
+                }
+            }
+            last_ms = now;
+            state = State::SendCommand;
+            break;
+        }
+    }
+};
+
+void RunLoop(Master& bus)
+{
+    PollDrive drive;
+    drive.last_ms = System::GetTick();
+    for (;;) {
+        bus.Process();
+        drive.Run(bus, System::GetTick());
+    }
+}
+```
+
+---
+
 ## See Also
 
 - [Modbus over Serial Line, §2.5.1](https://www.modbus.org/file/secure/modbusoverserial.pdf) — RTU framing, parity and timing. The IDLE-based boundary described above is a deliberate design decision.
@@ -284,7 +370,8 @@ void Poll() { slave.Rx_Process(); }
 5. [Ответ](#5-ответ)
 6. [Примеры использования](#6-примеры-использования)
 7. [Угловые случаи](#7-угловые-случаи)
-8. [См. также](#см-также)
+8. [Ведущий Modbus RTU](#8-ведущий-modbus-rtu)
+9. [См. также](#см-также)
 
 ---
 
@@ -410,6 +497,8 @@ SysInitStatus init = bus.SetUp(ModbusRTU_Slave::FrameFormat::E8_1);
 ---
 
 ## 5. Ответ
+
+Master и Slave используют общую функцию [`crc16_modbus(data, len)`](crc/crc16.h). Модуль `MODBUS` автоматически подключает `CRC16`. Для отдельного использования выберите `CRC16` или соберите `crc/crc16.c`. По умолчанию на каждый байт приходится одно обращение к таблице размером 512 байт во Flash. Для побитового расчёта без таблицы добавьте `crc16_modbus_runtime` в `defines` файла `project.json`. Для `123456789` результат равен `0x4B37`, на линии передаются байты `37 4B`.
 
 ```cpp
 uint8_t* reply = bus.GetTxBufferPtr();
@@ -563,6 +652,98 @@ void Poll() { slave.Rx_Process(); }
 | Парсер сохраняет указатель `data` | Нельзя — буфер переиспользуется следующим приёмом. |
 | Отменить или изменить ответ на линии | Невозможно — `CancelTxBuffer()` вернёт `Busy`. |
 | `DeInit()` во время ответа | Ответ обрывается; если он нужен целиком, сначала дождитесь TC. |
+
+---
+
+## 8. Ведущий Modbus RTU
+
+[ModbusRTU_Master](Interfaces/Modbus-master.hpp) выполняет один адресный запрос за раз. Модуль CMake по-прежнему собирает только Slave. Для Master нужны DMA TX/RX и функция миллисекунд, доступная из прерываний и основного цикла. Общий вывод DE и инверсного RE опционален. Разместите объект в доступной для DMA памяти и вызовите `SetUp()` после инициализации System и RCC.
+
+| Вызов | Функция | Данные |
+| --- | --- | --- |
+| `Read(slave, address, count, values, timeout_ms)` | 0x03 | 1–125 регистров Holding |
+| `Read(slave, address, count, values, timeout_ms, Master::ReadType::Input)` | 0x04 | 1–125 регистров Input |
+| `WriteSingleRegister(slave, address, value, timeout_ms)` | 0x06 | Одно слово |
+| `WriteMultipleRegisters(slave, address, count, values, timeout_ms)` | 0x10 | 1–123 слова |
+
+Адрес устройства 1–247. Адреса регистров отсчитываются от нуля, последний адрес диапазона не должен превышать 65535. Тайм-аут ответа задаётся в миллисекундах и должен быть больше нуля. `SysStatus::OK` подтверждает запуск. Отказ в запуске сохраняет предыдущий результат. Данные для записи копируются при вызове. Массив для чтения должен оставаться доступным до завершения запроса. Обновление массива происходит только после успешной проверки ответа.
+
+Вызывайте `Process()` независимо от состояния приложения. После завершения DMA TX включается прерывание USART TC. По TC ведущий снимает DE, запоминает время начала ожидания и запускает RX. Граница кадра определяется по IDLE. IRQ фиксирует время завершения приёма, поэтому поздний вызов `Process()` не меняет результат своевременного ответа. При достижении тайм-аута `Process()` отменяет незавершённый приём через `AbortRx()`. Время передачи запроса в тайм-аут ответа не входит. Обработчики прерываний одного USART и его DMA не должны вытеснять друг друга.
+
+`GetResult()` возвращает копию полей `status`, `function`, `slave`, `address`, `count`, `exception_code`. Начальное состояние — `Idle`, во время обмена — `Busy`. Итог сохраняется до следующего принятого запроса.
+
+| Статус | Значение |
+| --- | --- |
+| `OK` | Ответ проверен, данные чтения доступны |
+| `Timeout` | Приём не завершился до истечения тайм-аута |
+| `CRC_Error` | Контрольная сумма не совпала |
+| `UART_Error` | Ошибка USART, DMA или запуска приёма |
+| `InvalidResponse` | Ошибка длины, адреса, функции или подтверждения записи |
+| `Exception` | Ведомый вернул исключение, код находится в `exception_code` |
+
+Приложение управляет повторами и паузой между запросами. Внутрикадровая пауза может вызвать IDLE и разделить ответ. Драйвер не контролирует t1.5 и t3.5. После тайм-аута учитывайте возможность запоздалого ответа при выборе задержки повтора. В RTU нет идентификатора транзакции. См. [описание функций](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf) и [интервалы RTU](https://www.modbus.org/file/secure/modbusoverserial.pdf).
+
+### Пример FSM приложения
+
+В [примере для MAX300](https://inomaxtechnology.ru/upload/iblock/ec6/_-_-INOMAX-_-MAX300_V25R_2024.pdf#page=48) приняты адрес 1, скорость 19200 бод и пауза приложения 10 мс. Внешний автомат проходит три состояния `SendCommand → Wait → Parse`. Внутренний шаг выбирает регистр выходной частоты или состояния. Значения хранятся без пересчёта. При ошибке приложение повторяет тот же запрос после паузы. Запросы отправляет только этот автомат. В `RunLoop` передаётся уже настроенный Master.
+
+```cpp
+#include "Modbus-master.hpp"
+
+using Master = ModbusRTU_Master;
+enum class State { SendCommand, Wait, Parse };
+enum class Step { Frequency, DriveStatus };
+
+struct PollDrive {
+    State state = State::SendCommand;
+    Step step = Step::Frequency;
+    uint32_t last_ms = 0;
+    uint16_t word = 0, frequency = 0, drive_status = 0;
+    SysStatus start = SysStatus::NotInit;
+    Master::Result last{};
+
+    void Run(Master& bus, uint32_t now)
+    {
+        switch (state) {
+        case State::SendCommand:
+            if (now - last_ms < 10) return;
+            start = bus.Read(1, step == Step::Frequency ? 221 : 240, 1, &word, 100);
+            if (start == SysStatus::OK) state = State::Wait;
+            else last_ms = now;
+            break;
+
+        case State::Wait:
+            last = bus.GetResult();
+            if (last.status != Master::Status::Busy) state = State::Parse;
+            break;
+
+        case State::Parse:
+            if (last.status == Master::Status::OK) {
+                if (step == Step::Frequency) {
+                    frequency = word;
+                    step = Step::DriveStatus;
+                } else {
+                    drive_status = word;
+                    step = Step::Frequency;
+                }
+            }
+            last_ms = now;
+            state = State::SendCommand;
+            break;
+        }
+    }
+};
+
+void RunLoop(Master& bus)
+{
+    PollDrive drive;
+    drive.last_ms = System::GetTick();
+    for (;;) {
+        bus.Process();
+        drive.Run(bus, System::GetTick());
+    }
+}
+```
 
 ---
 

@@ -217,16 +217,16 @@ stm32_drivers_module(ADC    SOURCES src/adc.cpp DEPENDS DMA TIM)
 stm32_drivers_module(DAC    SOURCES src/dac.cpp)
 # Timing calculation is C++20 compile-time code included by i2c.hpp.
 stm32_drivers_module(I2C    SOURCES src/i2c.cpp DEPENDS DMA)
-stm32_drivers_module(MODBUS SOURCES Interfaces/Modbus-slave.cpp                 INCLUDE Interfaces DEPENDS UART DMA)
+stm32_drivers_module(MODBUS SOURCES Interfaces/Modbus-slave.cpp                 INCLUDE Interfaces DEPENDS UART DMA CRC16)
 stm32_drivers_module(CONTAINERS INCLUDE Containers)          # headers only
 stm32_drivers_module(FILTERS    INCLUDE Filters)             # headers only
 # PID - the author's own C++ controller (math/PID.*): fixed dt, dead zone,
 # integral contribution clamp. A simpler recurrence-based alternative is arm_pid_* in the DSP module.
 stm32_drivers_module(PID    SOURCES math/PID.cpp                        INCLUDE math)
-# CRC32 - portable software implementation (no HW peripheral, no lookup table),
-# see crc/crc32.h for why. Can also be fetched as a single file without the rest
-# of the driver library - stm32-bootloader does this itself, in its own
-# CMakeLists.txt, for standalone builds where "drivers" is off.
+# CRC-16/MODBUS, 512-byte table by default. Define crc16_modbus_runtime for bitwise CRC.
+stm32_drivers_module(CRC16  SOURCES crc/crc16.c                       INCLUDE crc)
+# IEEE CRC32, 1024-byte table by default. Define crc32_ieee_runtime for bitwise CRC.
+# The bootloader can also compile crc32.c independently of the driver library.
 stm32_drivers_module(CRC    SOURCES crc/crc32.c                       INCLUDE crc)
 
 # ---- DSP: a subset of Arm's current CMSIS-DSP (Apache-2.0) ---------------
@@ -238,7 +238,7 @@ stm32_drivers_module(CRC    SOURCES crc/crc32.c                       INCLUDE cr
 # as for every other one.
 stm32_drivers_module(DSP)
 
-# Example project.json: "drivers": ["MODBUS"] resolves UART and DMA automatically.
+# Example project.json: "drivers": ["MODBUS"] resolves UART, DMA and CRC16 automatically.
 # Request modules in project.json; do not patch this target's source list per project.
 # Header-only containers contribute include paths; DSP is fetched only if selected.
 # Resolve direct and transitive dependencies once, regardless of declaration order.

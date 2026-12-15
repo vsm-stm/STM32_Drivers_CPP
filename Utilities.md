@@ -191,6 +191,14 @@ void ChangeSampleRate(float sample_rate_hz) {
 
 ## 4. CRC32
 
+By default, CRC-16/MODBUS (module `CRC16`) and IEEE CRC32 (module `CRC`) use 512-byte and 1024-byte tables respectively. To omit both tables and calculate each bit in software, set this field in `project.json`:
+
+```json
+"defines": ["crc16_modbus_runtime", "crc32_ieee_runtime"]
+```
+
+Each flag works independently. Its presence selects bitwise calculation at compile time, even if set to `0`. Remove the flag to restore the table.
+
 ### CRC32 of one buffer and a stream of chunks
 
 Enable CRC, or build crc/crc32.c directly for portable use. This is software IEEE CRC32 (reflected polynomial 0xEDB88320), not the STM32 hardware CRC peripheral or Modbus CRC16. Start a stream with CRC32_INIT, update every chunk in order and finish once at the end. Feed the unfinished state into the next update, not the finalized checksum. Splitting input does not change the final CRC. The check value for ASCII 123456789 is 0xCBF43926; string terminators are excluded below.
@@ -487,6 +495,14 @@ void ChangeSampleRate(float sample_rate_hz) {
 ---
 
 ## 4. Контрольная сумма CRC32
+
+По умолчанию CRC-16/MODBUS (модуль `CRC16`) использует таблицу на 512 байт, а IEEE CRC32 (модуль `CRC`) — на 1024 байта. Чтобы исключить обе таблицы из прошивки и считать CRC побитово, укажите в `project.json` следующее поле.
+
+```json
+"defines": ["crc16_modbus_runtime", "crc32_ieee_runtime"]
+```
+
+Флаги работают независимо. Если флаг задан, даже со значением `0`, компилятор выбирает побитовый расчёт. Для возврата к таблице удалите соответствующий флаг.
 
 ### CRC32 одного буфера и потока фрагментов
 

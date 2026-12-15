@@ -302,6 +302,46 @@ SysStatus USART::Receive_DMA(uint8_t* data, uint32_t len)
 	return SysStatus::OK;
 }
 
+void USART::AbortRx()
+{
+	if (rx_status != SysStatus::Busy) return;
+
+	// Mask only the two possible RX completion paths. Keep shared pending IRQs.
+	const bool uart_enabled = NVIC_GetEnableIRQ(_instance.irq) != 0;
+	NVIC_DisableIRQ(_instance.irq);
+	bool dma = _dma_rx.HasSelection() && (USARTx->CR3 & USART_CR3_DMAR);
+#if defined(STM32F4) || defined(STM32F7)
+	dma = dma || _rx_dma_idle; // IDLE may already have cleared DMAR.
+#endif
+	const bool dma_enabled = dma && NVIC_GetEnableIRQ(_dma_rx.GetIRQn());
+	if (dma) NVIC_DisableIRQ(_dma_rx.GetIRQn());
+
+	// Preserve a packet completed between the initial check and IRQ masking.
+	if (rx_status == SysStatus::Busy) {
+		StopRx();
+		if (dma) {
+			_dma_rx.Stream_EN(DISABLE);
+			_dma_rx.ClearFlags();
+#if defined(STM32F7)
+			if (_cache_policy == System::CachePolicy::Cacheable)
+				System::CacheInvalidate(rx_data.data_ptr, rx_data.size);
+#endif
+#if defined(STM32F4) || defined(STM32F7)
+			_rx_dma_idle = false;
+			_rx_errors = 0;
+#endif
+		}
+		ClearRxFlags();
+		rx_data = {};
+		ClearDataReceivedFlag();
+		data_overflow_count = 0;
+		rx_status = SysStatus::OK;
+	}
+
+	if (dma_enabled) NVIC_EnableIRQ(_dma_rx.GetIRQn());
+	if (uart_enabled) NVIC_EnableIRQ(_instance.irq);
+}
+
 // Acquire and register one direction. Leave the shared vector in its
 // original state until both directions have been acquired.
 static bool AcquireUartDma(DMA_Sx& dma, IIRQHandler& handler,

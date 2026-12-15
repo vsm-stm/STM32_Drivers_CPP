@@ -1,4 +1,4 @@
-// Portable software CRC32 (no lookup table, no hardware peripheral).
+// Portable software CRC32 (IEEE).
 //
 // Polynomial 0xEDB88320 (reflected form of the standard IEEE 802.3 / zlib /
 // PNG polynomial 0x04C11DB7) — this is the CRC32 most tools already agree on
@@ -6,12 +6,8 @@
 // tool talking to the bootloader can verify against a library it already has
 // instead of a bespoke variant.
 //
-// No table: STM32 hardware CRC peripherals differ per family (fixed
-// polynomial on F4, configurable on G0) and are not used here on purpose —
-// this file has to build identically on any family. A lookup table would
-// trade ~1 KB of flash for speed; at typical firmware-update baud rates the
-// bootloader is link-limited, not CRC-limited, so the byte-at-a-time form
-// (this file) is the right trade for a minimal image.
+// Default: 1024-byte lookup table. Define crc32_ieee_runtime when compiling
+// crc32.c to use bitwise calculation. Both modes are independent of hardware.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>

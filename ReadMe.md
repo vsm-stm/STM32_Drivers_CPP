@@ -26,7 +26,7 @@ A C++20 library on top of CMSIS for the **STM32G0**, **STM32F4** and **STM32F7**
 System, GPIO and RCC also support **STM32L0/G4** with hardware selection at compilation. Main Flash is available on L0 and G4 with a matching bank map. DMA, USART, SPI, EXTI and ADC are also supported on both families. ADC supports software, EXTI and TIM triggers on L0/G4. See [ADC.md](ADC.md) and [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support).
 
 - **Core** (always built): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
+- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC, CRC16.
 
 The library is not a standalone CMake project: it is cloned and wired in by the [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) platform (see "Integration and build").
 
@@ -114,7 +114,8 @@ Status from the October 2026 review: driver modules were **compiled** (debug and
 | FILTERS | `Filters/` (headers) | header check | header check | header check |
 | PID | `math/PID.*` | ok | not tested | not tested |
 | DSP | subset of CMSIS-DSP v1.16.2 | ok | not tested | not tested |
-| CRC | `crc/crc32.*` (no tables, no hardware peripheral — portable) | ok | ok | ok |
+| CRC16 | `crc/crc16.*` (CRC-16/MODBUS, 512-byte table by default, bitwise with `crc16_modbus_runtime`) | ok | ok | ok |
+| CRC | `crc/crc32.*` (IEEE CRC32, 1024-byte table by default, bitwise with `crc32_ieee_runtime`) | ok | ok | ok |
 
 `FDCAN` also supports STM32G4 devices with this controller. See [FDCAN.md](FDCAN.md).
 
@@ -308,7 +309,8 @@ if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK)
     System::DebugTrap("Clock init");
 ```
 
-- For HSE pass the crystal frequency as the 3rd argument; the 4th is Q (default 2).
+- For HSE, pass the input frequency in Hz as the third argument. The fourth selects Q (default 2) or the voltage range on L0.
+- For an external signal on OSC_IN, use `ClockSystem::Init<clocks, ClockSystem::HSEMode::Bypass>()` with direct HSE or the PLL. The default is crystal mode.
 - `CalcPLL` finds an **exact** SYSCLK with AHB /1 and legal APB dividers, preferring the highest legal PLL input frequency, then the smallest P/R.
 - No exact solution → build error at `Init<clocks>()`.
 
@@ -1006,7 +1008,7 @@ C++20-библиотека поверх CMSIS для семейств **STM32G0*
 System, GPIO и RCC также поддерживают **STM32L0/G4** с выбором аппаратной реализации при компиляции. На L0 и G4 доступны основная Flash с согласованной картой банков, DMA, USART, SPI, EXTI и ADC. Для ADC на L0/G4 доступны программный запуск, EXTI и триггеры TIM. См. [ADC.md](ADC.md) и [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств).
 
 - **Ядро** (собирается всегда): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC.
+- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC, CRC16.
 
 Библиотека — не самостоятельный CMake-проект: её клонирует и подключает платформа [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) (см. «Подключение и сборка»).
 
@@ -1086,7 +1088,8 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | FILTERS | `Filters/` (заголовки) | проверка заголовков | проверка заголовков | проверка заголовков |
 | PID | `math/PID.*` | ок | не проверялось | не проверялось |
 | DSP | подмножество CMSIS-DSP v1.16.2 | ок | не проверялось | не проверялось |
-| CRC | `crc/crc32.*` (без таблиц и аппаратной периферии — переносимо) | ок | ок | ок |
+| CRC16 | `crc/crc16.*` (CRC-16/MODBUS, по умолчанию таблица 512 байт, с `crc16_modbus_runtime` побитовый расчёт) | ок | ок | ок |
+| CRC | `crc/crc32.*` (IEEE CRC32, по умолчанию таблица 1024 байта, с `crc32_ieee_runtime` побитовый расчёт) | ок | ок | ок |
 
 `FDCAN` также поддерживает STM32G4 с этим контроллером. См. [FDCAN.md](FDCAN.md).
 
@@ -1280,7 +1283,8 @@ if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK)
     System::DebugTrap("Clock init");
 ```
 
-- Для HSE передайте частоту кварца третьим аргументом; четвёртый — Q (по умолчанию 2).
+- Для HSE передайте входную частоту в Гц третьим аргументом. Четвёртый задаёт Q (по умолчанию 2), на L0 — диапазон напряжения.
+- Для внешнего сигнала на OSC_IN используйте `ClockSystem::Init<clocks, ClockSystem::HSEMode::Bypass>()` с прямым HSE или с PLL. По умолчанию выбран кварц.
 - `CalcPLL` находит **точную** SYSCLK с AHB /1 и допустимыми делителями APB, предпочитая максимальную допустимую частоту входа PLL, затем минимальный P/R.
 - Нет точного решения → ошибка сборки в `Init<clocks>()`.
 

@@ -179,6 +179,8 @@ during setup. UART sources are enabled together with one update per control regi
 
 `Receive_IRQ`/`Receive_DMA` starts a **fresh packet** and clears the previous ready flag, count and overflow counter.
 
+`AbortRx()` cancels an active `Receive_IRQ` or `Receive_DMA` from main. It discards partial data, waits for DMA EN=0 when needed and leaves RX ready for another receive. It preserves a completed packet, TX, DMA ownership and IRQ registrations. Cancellation generates no completion or error callback.
+
 **End of packet on IDLE — F4/F7 with DMA** (no waiting inside interrupts):
 
 1. Disable the UART RX interrupt sources and DMA requests (DMAR).
@@ -852,6 +854,8 @@ SysInitStatus status = link.SetUp();
 **Конец пакета по IDLE на G0/G4/L0.** IDLE отключает DMAR, запрашивает остановку DMA и завершает пакет в прерывании USART. Заполнение буфера обрабатывается в прерывании DMA RX. После запроса остановки драйвер читает текущий статус, чтобы дочитать оставшийся байт или хвост FIFO.
 
 > **Условие для G0/G4/L0.** к моменту остановки по IDLE последний запрос DMA уже должен быть обслужен. Прерывание DMA посреди переноса может оставить CNDTR недостоверным; такой пакет отбрасывается без чтения длины из DMA. Восстановление частичных данных после произвольной остановки не поддерживается. `Process()` и дополнительный таймер завершения не используются.
+
+`AbortRx()` отменяет активный `Receive_IRQ` или `Receive_DMA` из основного цикла. Метод отбрасывает неполный пакет, при работе с DMA дожидается EN=0 и разрешает новый приём. Уже готовый пакет, передача TX, ресурсы DMA и регистрация IRQ сохраняются. Отмена не вызывает обработчики завершения или ошибки.
 
 **Чтение результата:**
 

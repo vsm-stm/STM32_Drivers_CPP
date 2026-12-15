@@ -69,7 +69,7 @@ if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK)
 
 - targets the exact nominal **SYSCLK**;
 - sets AHB to /1 and picks the smallest legal divider for each APB bus;
-- for HSE, pass the real crystal frequency in Hz as `hse_clock`;
+- for HSE, pass the crystal or external clock frequency in Hz as `hse_clock`;
 - `pll_q` is up to you — USB/SDIO/RNG clock requirements are **not** derived from SYSCLK.
 
 **How the search works:**
@@ -85,6 +85,24 @@ Fsource * N == Frequested * M * output_divider
 L0 has no PLL input divider: it searches the allowed multiplier/output-divider pairs, preferring the smallest output divider. Its fourth argument is `VoltageRange` instead of `pll_q`; the default is Range 2.
 
 **No exact solution?** `CalcPLL` returns a configuration with `M = 0` (L0: `PLL_MUL = 0`), and `Init<clocks>()` fails a `static_assert` — the build stops. Choose another frequency or write a manual configuration. There is no "closest frequency" fallback.
+
+### External clock on OSC_IN
+
+For an STM32F446 driven by an external 8 MHz signal, use bypass with the PLL to get 180 MHz.
+
+```cpp
+constexpr auto clocks = ClockSystem::CalcPLL(
+    180 * MHz, ClockSystem::PLL_ClockSource::HSE, 8 * MHz);
+
+if (System::Init() != SysInitStatus::InitOK)
+    System::DebugTrap("System init");
+if (ClockSystem::Init<clocks, ClockSystem::HSEMode::Bypass>() != SysInitStatus::InitOK)
+    System::DebugTrap("Clock init");
+```
+
+For direct HSE, use `constexpr ClockSystem::Config clocks{.ClkSrc = ClockSystem::SystemClockSource::HSE, .HSE_Clk = 8 * MHz};` with the same `Init` call.
+
+`Init<clocks>()` defaults to `HSEMode::Crystal`. Both modes use the existing HSE frequency checks. Other clock sources ignore the mode. The driver sets `HSEBYP` before enabling HSE. If a bootloader left HSE running, the mode must match or `Init` returns `InitError` without stopping HSE.
 
 ---
 
@@ -111,7 +129,7 @@ if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK)
 | Source | How to configure |
 | --- | --- |
 | HSI, no PLL | `constexpr ClockSystem::Config clocks{};` |
-| HSE, no PLL | `.ClkSrc = HSE` and `.HSE_Clk = <crystal Hz>` |
+| HSE, no PLL | `.ClkSrc = HSE` and `.HSE_Clk = <HSE Hz>` |
 | LSI (G0 only) | nominal 32000 Hz |
 | LSE (G0 only) | 32768 Hz; backup-domain write access is opened temporarily, the previous DBP bit is restored, RTC is not reset |
 
@@ -231,7 +249,7 @@ Unknown F4/F7 selectors and families outside F4/F7/G0/L0/G4 stop with a clear `#
 
 Minimum SYSCLK from PLL: 24 MHz on F4/F7 (F446: 12.5 MHz), 12 MHz on G0, 2 MHz on L0, 8 MHz on G4.
 
-L0 accepts an HSE crystal frequency of 1..25 MHz; a PLL input must be 2..24 MHz. Its VCO maximum is 96/48/24 MHz for Range 1/2/3. G4 uses M=1..16, N=8..127, R/Q in {2,4,6,8}, P=2..31 and VCO 64..344 MHz; P/Q outputs remain disabled. These limits do not add HSE bypass, USB or other peripheral-clock configuration.
+L0 accepts an HSE crystal frequency of 1..25 MHz; a PLL input must be 2..24 MHz. Its VCO maximum is 96/48/24 MHz for Range 1/2/3. G4 uses M=1..16, N=8..127, R/Q in {2,4,6,8}, P=2..31 and VCO 64..344 MHz; P/Q outputs remain disabled. USB and other peripheral clocks are configured separately.
 
 ---
 
@@ -345,7 +363,7 @@ int main()
 
 ### Direct HSI, automatic PLL and passing clocks to consumers
 
-Choose exactly one startup function per reset, after System::Init and before peripheral setup. Both Config objects are constexpr; the PLL search and validation are not run-time calculations. Direct HSI ignores PLL coefficients. For HSE, pass the board's actual crystal frequency to CalcPLL, as in section 3. A manual Config is shown in that section for targets where an exact automatic solution is unavailable. GetAPB1Clock derives a nominal value without applying hardware; it is not a measurement and does not replace checking Init's result.
+Choose exactly one startup function per reset, after System::Init and before peripheral setup. Both Config objects are constexpr; the PLL search and validation are not run-time calculations. Direct HSI ignores PLL coefficients. For HSE, pass the board's actual HSE frequency to CalcPLL, as in section 3. A manual Config is shown in that section for targets where an exact automatic solution is unavailable. GetAPB1Clock derives a nominal value without applying hardware; it is not a measurement and does not replace checking Init's result.
 
 ```cpp
 #include "rcc.hpp"
@@ -478,6 +496,24 @@ if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK)
 - G0 поддерживает HSI/HSE/PLL/LSI/LSE; `PLL` использует выход R. Делители P/Q записываются, но выходы P/Q не включаются. APB2 на G0 нет.
 - LSE включается с временным разрешением записи в backup-домен; прежнее значение DBP восстанавливается, RTC не сбрасывается.
 
+### Внешний сигнал на OSC_IN
+
+Для STM32F446 с внешним сигналом 8 МГц на OSC_IN включите bypass при запуске PLL на 180 МГц.
+
+```cpp
+constexpr auto clocks = ClockSystem::CalcPLL(
+    180 * MHz, ClockSystem::PLL_ClockSource::HSE, 8 * MHz);
+
+if (System::Init() != SysInitStatus::InitOK)
+    System::DebugTrap("System init");
+if (ClockSystem::Init<clocks, ClockSystem::HSEMode::Bypass>() != SysInitStatus::InitOK)
+    System::DebugTrap("Clock init");
+```
+
+Для прямого HSE без PLL задайте `constexpr ClockSystem::Config clocks{.ClkSrc = ClockSystem::SystemClockSource::HSE, .HSE_Clk = 8 * MHz};` и используйте тот же вызов `Init`.
+
+По умолчанию `Init<clocks>()` выбирает `HSEMode::Crystal`. В обоих режимах действуют прежние проверки частоты HSE. Для других источников режим игнорируется. Драйвер задаёт `HSEBYP` до включения HSE. Если загрузчик оставил HSE включённым в другом режиме, `Init` возвращает `InitError` и оставляет HSE включённым.
+
 ---
 
 ## 4. Точная частота и приоритет для jitter
@@ -486,7 +522,7 @@ if (ClockSystem::Init<clocks>() != SysInitStatus::InitOK)
 
 - рассчитывает точную номинальную **SYSCLK**;
 - ставит AHB /1 и выбирает минимальные допустимые делители APB;
-- для HSE передайте реальную частоту кварца в Гц в `hse_clock`;
+- для HSE передайте частоту кварца или внешнего сигнала в Гц в `hse_clock`;
 - `pll_q` задаёте вы — требования USB/SDIO/RNG из целевой SYSCLK **не** выводятся.
 
 **Как идёт поиск:**
@@ -601,7 +637,7 @@ constexpr auto clocks = ClockSystem::CalcPLL(
 
 Минимальная SYSCLK от PLL: 24 МГц для F4/F7 (F446 — 12,5 МГц), 12 МГц для G0, 2 МГц для L0, 8 МГц для G4.
 
-На L0 поддерживается частота кварца HSE 1..25 МГц; вход PLL — 2..24 МГц. Предел VCO — 96/48/24 МГц для Range 1/2/3. На G4: M=1..16, N=8..127, R/Q из {2,4,6,8}, P=2..31, VCO 64..344 МГц; выходы P/Q не включаются. Поддержка HSE bypass, USB и настройки прочих периферийных тактов этим не добавляется.
+На L0 поддерживается частота кварца HSE 1..25 МГц; вход PLL — 2..24 МГц. Предел VCO — 96/48/24 МГц для Range 1/2/3. На G4: M=1..16, N=8..127, R/Q из {2,4,6,8}, P=2..31, VCO 64..344 МГц; выходы P/Q не включаются. Тактирование USB и другой периферии настраивается отдельно.
 
 **Что `Init<config>()` делает с аппаратурой:**
 
@@ -697,7 +733,7 @@ int main()
 
 ### Прямой HSI, автоматический PLL и передача конфигурации потребителям
 
-За один reset выбирается одна функция настройки, после System::Init и до периферии. Оба Config — constexpr; поиск PLL и проверки не выполняются во время работы. Прямой HSI игнорирует коэффициенты PLL. Для HSE передайте фактическую частоту кварца платы в CalcPLL, как в разделе 3. Там же показан ручной Config для целей, где точного автоматического решения нет. GetAPB1Clock вычисляет номинальную частоту без настройки аппаратуры: это не измерение и не замена проверке результата Init.
+За один reset выбирается одна функция настройки, после System::Init и до периферии. Оба Config — constexpr; поиск PLL и проверки не выполняются во время работы. Прямой HSI игнорирует коэффициенты PLL. Для HSE передайте фактическую частоту HSE платы в CalcPLL, как в разделе 3. Там же показан ручной Config для целей, где точного автоматического решения нет. GetAPB1Clock вычисляет номинальную частоту без настройки аппаратуры: это не измерение и не замена проверке результата Init.
 
 ```cpp
 #include "rcc.hpp"

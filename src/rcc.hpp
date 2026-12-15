@@ -23,13 +23,22 @@
  *       System::DebugTrap("Clock hardware timeout");
  * @endcode
  *
+ * STM32F446, external 8 MHz on OSC_IN, PLL supplies SYSCLK:
+ * @code
+ *   constexpr auto clocks = ClockSystem::CalcPLL(
+ *       180 * MHz, ClockSystem::PLL_ClockSource::HSE, 8 * MHz);
+ *   // After System::Init(), check the result as above.
+ *   auto status = ClockSystem::Init<clocks, ClockSystem::HSEMode::Bypass>();
+ * @endcode
+ *
  * Direct HSE example (the selected MCU/board must support an 8 MHz HSE):
  * @code
  *   constexpr ClockSystem::Config clocks{
  *       .ClkSrc = ClockSystem::SystemClockSource::HSE,
  *       .HSE_Clk = 8 * MHz
  *   };
- *   // After System::Init(): ClockSystem::Init<clocks>().
+ *   // Crystal: ClockSystem::Init<clocks>().
+ *   // External clock: ClockSystem::Init<clocks, ClockSystem::HSEMode::Bypass>().
  * @endcode
  *
  * Manual G0 PLL example, SYSCLK=16 MHz / 1 * 8 / 2 = 64 MHz:
@@ -78,6 +87,8 @@ public:
 	using AHB_Divider = RCCDefs::AHB_Divider;
 	using APB_Divider = RCCDefs::APB_Divider;
 	using PLL_ClockSource = RCCDefs::PLL_ClockSource;
+	/// HSE oscillator with a crystal or an external clock driving OSC_IN.
+	enum class HSEMode : uint8_t { Crystal, Bypass };
 #if defined(STM32L0)
 	using MSI_Range = RCCDefs::MSI_Range;
 	using VoltageRange = RCCDefs::VoltageRange;
@@ -115,9 +126,12 @@ public:
 	/**
 	 * @brief Validate a constant Config and apply it once to hardware.
 	 * @tparam config Automatic or manual C++20 constant configuration.
+	 * @tparam hse_mode Select Bypass for an external clock on OSC_IN, directly
+	 *         or through the PLL. Ignored when the clock path does not use HSE.
+	 *         An already enabled HSE must match the requested mode.
 	 * @return InitOK after switching and publishing clocks; InitError for a
-	 *         repeated attempt or hardware-ready timeout. Configuration errors
-	 *         are compilation errors, not a run-time InitError.
+	 *         repeated attempt, a mode conflict on a running HSE or a hardware timeout.
+	 *         Invalid clock calculations are diagnosed at compile time.
 	 * @pre Successful System::Init(), reset clock source, working SysTick; call before drivers.
 	 *
 	 * Raises Flash latency before raising HCLK, lowers it only after switching
@@ -126,7 +140,7 @@ public:
 	 * With an integer SysTick reload, some clocks cannot produce exactly 1 ms:
 	 * G0 LSE /1 uses 32 cycles per tick (1024 ticks/s), so GetTick is nominal.
 	 */
-	template<Config config>
+	template<Config config, HSEMode hse_mode = HSEMode::Crystal>
 	static SysInitStatus Init()
 	{
 		static constexpr Prepared prepared = Prepare(config);
@@ -138,7 +152,7 @@ public:
 		static_assert(prepared.error != Error::Divider, "RCC: invalid AHB/APB divider");
 		static_assert(prepared.error != Error::Frequency, "RCC: SYSCLK/HCLK/APB frequency is outside the device limits");
 		static_assert(prepared.error != Error::Tick, "RCC: HCLK cannot provide the configured SysTick period");
-		return Apply(prepared);
+		return Apply(prepared, hse_mode);
 	}
 
 	/**
@@ -163,7 +177,7 @@ private:
 	using Error = RCCDefs::Error;
 	using Prepared = RCCDefs::Prepared;
 	static uint32_t HSESrcClk;
-	static SysInitStatus Apply(const Prepared& config);
+	static SysInitStatus Apply(const Prepared& config, HSEMode hse_mode);
 	static constexpr Prepared Prepare(const Config& config);
 };
 
