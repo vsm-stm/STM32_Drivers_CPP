@@ -237,6 +237,18 @@ public:
 	 */
 	static void Delay_us(uint32_t delay);
 
+#if defined(DEBUG) && defined(DBGMCU_CR_TRACE_IOEN_Msk) && defined(DBGMCU_CR_TRACE_MODE_Msk)
+	/**
+	 * @brief Enable asynchronous SWO and set its prescaler from SystemCoreClock.
+	 * @param swo_frequency Requested SWO line rate in Hz. Zero or an out-of-range
+	 *        divider leaves trace registers unchanged.
+	 * @note Debug builds only. Reserve the SWO pin and configure the ITM port
+	 *       and receive rate in the debugger. Call again after changing HCLK.
+	 *       For an exact line rate, choose a divisor of every HCLK used for tracing.
+	 */
+	static void EnableSWO(uint32_t swo_frequency);
+#endif
+
 	/**
 	 * @brief Non-blocking write to ITM channel 0. Stops at the first unready port.
 	 * @param ptr Pointer to data; nullptr returns zero.

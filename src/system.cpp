@@ -309,6 +309,21 @@ void System::Delay_us(uint32_t delay)
 	while ((DWT->CYCCNT - start) < wait) {}
 }
 
+#if defined(DEBUG) && defined(DBGMCU_CR_TRACE_IOEN_Msk) && defined(DBGMCU_CR_TRACE_MODE_Msk)
+void System::EnableSWO(uint32_t swo_frequency)
+{
+	if (swo_frequency == 0U || swo_frequency > SystemCoreClock)
+		return;
+	const uint32_t prescaler = SystemCoreClock / swo_frequency - 1U;
+	if (prescaler > (TPI_ACPR_PRESCALER_Msk >> TPI_ACPR_PRESCALER_Pos))
+		return;
+
+	CoreDebug->DEMCR = CoreDebug->DEMCR | CoreDebug_DEMCR_TRCENA_Msk;
+	TPI->ACPR = prescaler << TPI_ACPR_PRESCALER_Pos;
+	DBGMCU->CR = (DBGMCU->CR & ~DBGMCU_CR_TRACE_MODE_Msk) | DBGMCU_CR_TRACE_IOEN_Msk;
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // System::SWOTrace
 // ---------------------------------------------------------------------------
