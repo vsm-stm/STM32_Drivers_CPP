@@ -24,7 +24,7 @@
 The examples are independent, complete C++ functions/classes. They use the public headers of this checkout. Enable the appropriate optional module in project.json; WS2812B is a TIM helper, not a separate module. These utilities perform no automatic sampling, IRQ registration or application integration.
 
 ```json
-"drivers": ["CONTAINERS", "PID", "CRC", "DSP"]
+"drivers": ["CONTAINERS", "PID", "CRC32", "DSP"]
 ```
 
 ## 2. Containers
@@ -191,7 +191,7 @@ void ChangeSampleRate(float sample_rate_hz) {
 
 ## 4. CRC32
 
-By default, CRC-16/MODBUS (module `CRC16`) and IEEE CRC32 (module `CRC`) use 512-byte and 1024-byte tables respectively. To omit both tables and calculate each bit in software, set this field in `project.json`:
+By default, CRC-16/MODBUS (module `CRC16`) and IEEE CRC32 (module `CRC32`) use 512-byte and 1024-byte tables respectively. To omit both tables and calculate each bit in software, set this field in `project.json`:
 
 ```json
 "defines": ["crc16_modbus_runtime", "crc32_ieee_runtime"]
@@ -201,7 +201,7 @@ Each flag works independently. Its presence selects bitwise calculation at compi
 
 ### CRC32 of one buffer and a stream of chunks
 
-Enable CRC, or build crc/crc32.c directly for portable use. This is software IEEE CRC32 (reflected polynomial 0xEDB88320), not the STM32 hardware CRC peripheral or Modbus CRC16. Start a stream with CRC32_INIT, update every chunk in order and finish once at the end. Feed the unfinished state into the next update, not the finalized checksum. Splitting input does not change the final CRC. The check value for ASCII 123456789 is 0xCBF43926; string terminators are excluded below.
+Enable `CRC32`, or build crc/crc32.c directly for portable use. This is software IEEE CRC32 (reflected polynomial 0xEDB88320), not the STM32 hardware CRC peripheral or Modbus CRC16. Start a stream with CRC32_INIT, update every chunk in order and finish once at the end. Feed the unfinished state into the next update, not the finalized checksum. Splitting input does not change the final CRC. The check value for ASCII 123456789 is 0xCBF43926; string terminators are excluded below.
 
 ```cpp
 #include "crc32.h"
@@ -329,7 +329,7 @@ RGB also provides equality/inequality and named presets Black/White/Red/Green/Bl
 Примеры — независимые полные функции/классы C++ с публичными заголовками текущего checkout. В project.json включается соответствующий модуль; WS2812B — утилита TIM, а не отдельный модуль. Автоматической выборки, регистрации IRQ и интеграции с приложением здесь нет.
 
 ```json
-"drivers": ["CONTAINERS", "PID", "CRC", "DSP"]
+"drivers": ["CONTAINERS", "PID", "CRC32", "DSP"]
 ```
 
 ## 2. Контейнеры
@@ -496,7 +496,7 @@ void ChangeSampleRate(float sample_rate_hz) {
 
 ## 4. Контрольная сумма CRC32
 
-По умолчанию CRC-16/MODBUS (модуль `CRC16`) использует таблицу на 512 байт, а IEEE CRC32 (модуль `CRC`) — на 1024 байта. Чтобы исключить обе таблицы из прошивки и считать CRC побитово, укажите в `project.json` следующее поле.
+По умолчанию CRC-16/MODBUS (модуль `CRC16`) использует таблицу на 512 байт, а IEEE CRC32 (модуль `CRC32`) — на 1024 байта. Чтобы исключить обе таблицы из прошивки и считать CRC побитово, укажите в `project.json` следующее поле.
 
 ```json
 "defines": ["crc16_modbus_runtime", "crc32_ieee_runtime"]
@@ -506,7 +506,7 @@ void ChangeSampleRate(float sample_rate_hz) {
 
 ### CRC32 одного буфера и потока фрагментов
 
-Подключается CRC, либо crc/crc32.c собирается отдельно для переносимого кода. Это программный IEEE CRC32 (отражённый полином 0xEDB88320), не периферия CRC STM32 и не Modbus CRC16. Поток начинается с CRC32_INIT, фрагменты обновляются по порядку, finish вызывается один раз в конце. В следующий update передаётся незавершённое состояние, не финальная контрольная сумма. Разбиение входа не меняет CRC. Проверочное значение ASCII 123456789 — 0xCBF43926; завершающий ноль строки здесь не учитывается.
+Подключите `CRC32` или соберите crc/crc32.c отдельно для переносимого кода. Это программный IEEE CRC32 (отражённый полином 0xEDB88320), не периферия CRC STM32 и не Modbus CRC16. Поток начинается с CRC32_INIT, фрагменты обновляются по порядку, finish вызывается один раз в конце. В следующий update передаётся незавершённое состояние, не финальная контрольная сумма. Разбиение входа не меняет CRC. Проверочное значение ASCII 123456789 — 0xCBF43926; завершающий ноль строки здесь не учитывается.
 
 ```cpp
 #include "crc32.h"

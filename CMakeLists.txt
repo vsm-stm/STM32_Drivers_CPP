@@ -227,7 +227,7 @@ stm32_drivers_module(PID    SOURCES math/PID.cpp                        INCLUDE 
 stm32_drivers_module(CRC16  SOURCES crc/crc16.c                       INCLUDE crc)
 # IEEE CRC32, 1024-byte table by default. Define crc32_ieee_runtime for bitwise CRC.
 # The bootloader can also compile crc32.c independently of the driver library.
-stm32_drivers_module(CRC    SOURCES crc/crc32.c                       INCLUDE crc)
+stm32_drivers_module(CRC32  SOURCES crc/crc32.c                       INCLUDE crc)
 
 # ---- DSP: a subset of Arm's current CMSIS-DSP (Apache-2.0) ---------------
 # Fast math (sin/cos/sqrt/atan2/...), controllers (PID), and common tables.

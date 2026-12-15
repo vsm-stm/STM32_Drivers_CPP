@@ -41,7 +41,8 @@ The index covers the exposed API, not every mode of the STM32 hardware. Low-leve
 | [EXTI](EXTI.md) | Physical GPIO edges, input pulls, source masking, shared-vector capacity; no debounce/event-mode API | `EXTI_Line`, `Edge::Rising/Falling/Both`, `SetUp`, `IRQ_en`, `GetIRQn`, `DeInit`, `OnInterrupt` |
 | [RTC](RTC.md) | Retained calendar, decimal/BCD, alarms, wakeup, timestamp polling/IRQ, calibration and clock output | `SetUp`, `SetTime`, `SetDate`, `SetTime_hex`, `SetDate_hex`, `GetDateTime`, `GetTime`, `GetDate`, `EnableWakeUpTimer`, `DisableWakeUpTimer`, `EnableAlarm_A/B`, `EnableTimestamp`, `GetTimestamp`, `IRQ_en`, `SetCalibration`, `EnableCOE`, `WriteProtection`, `to_bcd`, `DeInit; OnWakeup`, `OnAlarmA/B`, `OnTimestamp` |
 | [Flash](Flash.md) | Geometry/banks, raw programming, reserved-sector journal, explicit load/save, incomplete-record recovery | `GetFlashSector`, `FLASH_SECTOR_COUNT`, `flash_base::init`, `enable_access`, `ready`, `erase_sector`, `mass_erase`, `clear_errors`, `read<T>`, `write<T>; flash_data::SetUp`, `read_data`, `write_data` |
-| [Modbus transport](Modbus.md) | RS-485 DE, DMA, main parser, CRC validation/appending, application address/function/broadcast policy | `SetRxParse`, `SetUp`, `Rx_Process`, `GetTxBufferPtr`, `CancelTxBuffer`, `SendData`, `DeInit` |
+| [Modbus RTU Slave](Modbus.md#6-usage-examples) | RS-485 DE, DMA, main parser, CRC validation/appending, application address/function/broadcast policy | `SetRxParse`, `SetUp`, `Rx_Process`, `GetTxBufferPtr`, `CancelTxBuffer`, `SendData`, `DeInit` |
+| [Modbus RTU Master](Modbus.md#8-modbus-rtu-master) | Register reads and writes, reply validation, polling, timeouts and exceptions | `SetUp`, `Read`, `WriteSingleRegister`, `WriteMultipleRegisters`, `Process`, `GetResult` |
 | [Filters](Filters.md) | First-sample/zero startup, independent signals, float calculation, median→EMA and reset | `MovingAverage<N,Sample,Sum>`, `ExponentialMovingAverage<Sample,Value>`, `Median3<Sample>`, `add_new_sample`, `sum/value`, `constructor startup mode` |
 | [Containers](Utilities.md) | Queue/map/list operations, full storage, borrowed pointers and deleting during traversal | `RingQueue`, `StaticMap`, `StaticSList`, `StaticDList` |
 | [PID](Utilities.md) | Default/explicit construction, one settings structure, integral-preserving tuning and P/I/D diagnostics | `PID::Parameters`, `PID`, `u`, `Reset`, `get_parameters`, `set_parameters`, `p_term`, `i_term`, `d_term` |
@@ -72,6 +73,7 @@ The index covers the exposed API, not every mode of the STM32 hardware. Low-leve
 | Direct HSI, automatic PLL and passing clocks to consumers | [RCC.md](RCC.md#direct-hsi-automatic-pll-and-passing-clocks-to-consumers) |
 | Nonblocking main-loop timing and explicit DMA cache handover | [System.md](System.md#nonblocking-main-loop-timing-and-explicit-dma-cache-handover) |
 | A complete application parser and reply-buffer cancellation | [Modbus.md](Modbus.md#a-complete-application-parser-and-reply-buffer-cancellation) |
+| Modbus RTU Master polling in the main loop | [Modbus.md](Modbus.md#main-loop-polling-example) |
 | Independent channels, float inputs and restarting history | [Filters.md](Filters.md#independent-channels-float-inputs-and-restarting-history) |
 | Queue and unique-key map | [Utilities.md](Utilities.md#queue-and-unique-key-map) |
 | Lists, stable indices and deletion during traversal | [Utilities.md](Utilities.md#lists-stable-indices-and-deletion-during-traversal) |
@@ -150,7 +152,8 @@ The 26 newly added complete scenarios were syntax-checked as C++20 using arm-non
 | [EXTI](EXTI.md) | Фронты GPIO, подтяжки входа, маскирование источника, вместимость общего вектора; API дребезга/event-режима нет | `EXTI_Line`, `Edge::Rising/Falling/Both`, `SetUp`, `IRQ_en`, `GetIRQn`, `DeInit`, `OnInterrupt` |
 | [RTC](RTC.md) | Сохранённый календарь, десятичные/BCD данные, будильники, wakeup, timestamp polling/IRQ, калибровка и выход частоты | `SetUp`, `SetTime`, `SetDate`, `SetTime_hex`, `SetDate_hex`, `GetDateTime`, `GetTime`, `GetDate`, `EnableWakeUpTimer`, `DisableWakeUpTimer`, `EnableAlarm_A/B`, `EnableTimestamp`, `GetTimestamp`, `IRQ_en`, `SetCalibration`, `EnableCOE`, `WriteProtection`, `to_bcd`, `DeInit; OnWakeup`, `OnAlarmA/B`, `OnTimestamp` |
 | [Flash](Flash.md) | Геометрия/банки, raw-программирование, журнал в выделенном секторе, явные load/save, неполная запись | `GetFlashSector`, `FLASH_SECTOR_COUNT`, `flash_base::init`, `enable_access`, `ready`, `erase_sector`, `mass_erase`, `clear_errors`, `read<T>`, `write<T>; flash_data::SetUp`, `read_data`, `write_data` |
-| [Modbus transport](Modbus.md) | RS-485 DE, DMA, парсер main, проверка/добавление CRC, правила адреса/функции/broadcast приложения | `SetRxParse`, `SetUp`, `Rx_Process`, `GetTxBufferPtr`, `CancelTxBuffer`, `SendData`, `DeInit` |
+| [Modbus RTU Slave](Modbus.md#6-примеры-использования) | RS-485 DE, DMA, парсер main, проверка/добавление CRC, правила адреса/функции/broadcast приложения | `SetRxParse`, `SetUp`, `Rx_Process`, `GetTxBufferPtr`, `CancelTxBuffer`, `SendData`, `DeInit` |
+| [Modbus RTU Master](Modbus.md#8-ведущий-modbus-rtu) | Чтение и запись регистров, проверка ответов, опрос, тайм-ауты и исключения | `SetUp`, `Read`, `WriteSingleRegister`, `WriteMultipleRegisters`, `Process`, `GetResult` |
 | [Filters](Filters.md) | Старт с первого отсчёта/нуля, независимые сигналы, расчёт float, median→EMA и сброс | `MovingAverage<N,Sample,Sum>`, `ExponentialMovingAverage<Sample,Value>`, `Median3<Sample>`, `add_new_sample`, `sum/value`, `constructor startup mode` |
 | [Containers](Utilities.md) | Очередь/таблица/списки, заполнение, выданные указатели и удаление при обходе | `RingQueue`, `StaticMap`, `StaticSList`, `StaticDList` |
 | [PID](Utilities.md) | Конструктор с defaults/явными параметрами, единая структура настроек, сохранение интеграла и диагностика P/I/D | `PID::Parameters`, `PID`, `u`, `Reset`, `get_parameters`, `set_parameters`, `p_term`, `i_term`, `d_term` |
@@ -181,6 +184,7 @@ The 26 newly added complete scenarios were syntax-checked as C++20 using arm-non
 | Прямой HSI, автоматический PLL и передача конфигурации потребителям | [RCC.md](RCC.md#прямой-hsi-автоматический-pll-и-передача-конфигурации-потребителям) |
 | Время в main без блокировки и явная передача кешируемого DMA-буфера | [System.md](System.md#время-в-main-без-блокировки-и-явная-передача-кешируемого-dma-буфера) |
 | Полный парсер приложения и отмена подготовленного ответа | [Modbus.md](Modbus.md#полный-парсер-приложения-и-отмена-подготовленного-ответа) |
+| Опрос Modbus RTU Master в основном цикле | [Modbus.md](Modbus.md#пример-опроса-в-основном-цикле) |
 | Независимые каналы, вход float и повторный запуск истории | [Filters.md](Filters.md#независимые-каналы-вход-float-и-повторный-запуск-истории) |
 | Очередь и таблица уникальных ключей | [Utilities.md](Utilities.md#очередь-и-таблица-уникальных-ключей) |
 | Списки, стабильные индексы и удаление при обходе | [Utilities.md](Utilities.md#списки-стабильные-индексы-и-удаление-при-обходе) |

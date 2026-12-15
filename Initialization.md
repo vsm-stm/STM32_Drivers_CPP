@@ -459,18 +459,7 @@ constinit flash_data settings(settings_sector, payload, sizeof payload);
 
 ### Modbus и самостоятельный DMA
 
-```cpp
-#include "Modbus-slave.hpp"
-using U = USART::_3;
-constinit ModbusRTU_Slave modbus(U::instance, 19200,
-    U::TX::PD8, U::RX::PD9, PIN(GPIOD_BASE, 2),
-    U::DMA::TX_DMA1_Stream3, U::DMA::RX_DMA1_Stream1);
-
-// Отдельный альтернативный потребитель TX-потока, не одновременно с modbus:
-constinit DMA_Sx standalone(U::DMA::TX_DMA1_Stream3);
-```
-
-- Modbus требует оба DMA; DE — обычный GPIO приложения. Формат, парсер, TX-буфер и граница по IDLE вместо строгих RTU t1.5/t3.5: [Modbus.md](Modbus.md).
+- Master и Slave требуют DMA TX и RX и владеют ими через USART. Для управления направлением используется GPIO приложения. Master также принимает функцию счётчика миллисекунд. Примеры объявления и настройки приведены в [Modbus.md](Modbus.md#русский).
 - На G0 самостоятельный DMA: `constinit DMA_Sx channel(DMA1_Channel1_BASE, USART::_1::DMA::TX);`.
 - Конструктор DMA только сохраняет описание; `SetUp()` проверяет ресурс и параметры. При работе через драйвер периферии отдельный объект DMA не создаётся: [DMA.md](DMA.md).
 - RTC не принимает привязок в конструкторе, настройки применяются в `SetUp()`: [RTC.md](RTC.md).
@@ -519,7 +508,7 @@ if (tx.IsValid() && tx.periph_base && tx.periph_base != instance.periph)
 | TIM | Нет вывода для DMA, чужой/повторный канал, общий DMA, маршрут |
 | EXTI | Внешний вывод GPIO, фронт |
 | DAC | Номер/доступность канала |
-| Modbus | Отсутствующий TX/RX DMA; остальные привязки проверяет USART |
+| Modbus | Отсутствующий TX/RX DMA или функция счётчика миллисекунд у Master. Привязки USART проверяет базовый конструктор |
 
 ### От конструктора к полному сценарию
 

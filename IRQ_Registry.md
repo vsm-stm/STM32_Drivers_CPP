@@ -191,7 +191,7 @@ Each extra slot per vector costs `IRQ_TABLE_SIZE × 4` bytes — roughly 0.4 KB 
 
 ## 9. Include order and IRQ_MAX_SHARED
 
-Both settings live in **`Drivers/src/irq_registry_settings.hpp`**. It is included by `irq_registry.hpp`, so the dispatcher, all drivers and your application see the same values. No `CMakeLists.txt` change is needed.
+**`Drivers/src/irq_registry_settings.hpp`** supplies the defaults for both settings. It is included by `irq_registry.hpp`. Use the same values in the dispatcher, all drivers and your application.
 
 Default:
 
@@ -201,13 +201,13 @@ Default:
 #endif
 ```
 
-To allow five handlers per vector, change the value **in that settings header**:
+To allow five handlers per vector, add a project-wide definition to `project.json`.
 
-```cpp
-#define IRQ_MAX_SHARED 5
+```json
+"defines": ["IRQ_MAX_SHARED=5"]
 ```
 
-Then rebuild the driver library and every firmware image that uses it.
+Then rebuild the driver library and every firmware image that uses it. [Compile-time driver settings](ReadMe.md#compile-time-driver-settings)
 
 > **Do not** `#define IRQ_MAX_SHARED` locally in `main.cpp` or a driver. Other source files would not see it, and you would get different class/table layouts in different files.
 
@@ -500,7 +500,7 @@ IRQ_TABLE_SIZE × IRQ_MAX_SHARED × 4 байта   (.bss, 32-битные ука
 
 ## 9. Порядок include и IRQ_MAX_SHARED
 
-Обе настройки находятся в **`Drivers/src/irq_registry_settings.hpp`**. Его подключает `irq_registry.hpp`, поэтому диспетчер, все драйверы и приложение видят одни и те же значения. Правки `CMakeLists.txt` не нужны.
+Значения по умолчанию находятся в **`Drivers/src/irq_registry_settings.hpp`**. Его подключает `irq_registry.hpp`. Используйте одинаковые значения в диспетчере, драйверах и приложении.
 
 По умолчанию:
 
@@ -510,13 +510,13 @@ IRQ_TABLE_SIZE × IRQ_MAX_SHARED × 4 байта   (.bss, 32-битные ука
 #endif
 ```
 
-Чтобы разрешить пять обработчиков на вектор, измените значение **в этом заголовке настроек**:
+Чтобы разрешить пять обработчиков на вектор, добавьте определение в `project.json`.
 
-```cpp
-#define IRQ_MAX_SHARED 5
+```json
+"defines": ["IRQ_MAX_SHARED=5"]
 ```
 
-Затем пересоберите библиотеку драйверов и все использующие её прошивки.
+Затем пересоберите библиотеку драйверов и все использующие её прошивки. [Настройки драйверов при компиляции](ReadMe.md#настройки-драйверов-при-компиляции)
 
 > **Не** определяйте `IRQ_MAX_SHARED` локально в `main.cpp` или драйвере. Остальные файлы этого не увидят, и в разных файлах получатся разные раскладки класса и таблицы.
 

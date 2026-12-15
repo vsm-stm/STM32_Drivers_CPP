@@ -100,7 +100,7 @@ LPUART instances are named `USART::_LP1` and `USART::_LP2` where present. A GPIO
 | `0` | plain `SET_BIT`/`CLEAR_BIT`/`MODIFY_REG` |
 | `1` | ST `ATOMIC_*`: LDREX/STREX with retry on F4/F7/G4. Short PRIMASK mask/restore per update on G0/L0 |
 
-- Change it in `uart.hpp` and rebuild drivers **and** application. Defining it only in `main.cpp` does not affect `uart.cpp`.
+- Set `UART_USE_ATOMIC=1` in `project.json` under `defines` and rebuild the drivers and application. The fallback value is in `uart.hpp`. [Compile-time driver settings](ReadMe.md#compile-time-driver-settings)
 - Chosen by the preprocessor — no run-time branch.
 - It protects individual register updates only. Serializing transfer calls, buffer/state access and setup/teardown is still the caller's job.
 - Status reads, SR/ICR flag clearing and whole-register initialization are always direct accesses.
@@ -765,7 +765,7 @@ BRR = (kernel_clock + baud/2) / baud,   16 ≤ BRR ≤ 65535,   baud ≤ kernel_
 | `0` | обычные `SET_BIT`/`CLEAR_BIT`/`MODIFY_REG` |
 | `1` | `ATOMIC_*` от ST: LDREX/STREX с повтором на F4/F7/G4. На G0/L0 кратко маскируются прерывания с восстановлением прежнего PRIMASK |
 
-- Меняйте значение в `uart.hpp` и пересобирайте драйверы **и** приложение. Определение только в `main.cpp` не влияет на `uart.cpp`.
+- Добавьте `UART_USE_ATOMIC=1` в массив `defines` файла `project.json` и пересоберите драйверы и приложение. Значение по умолчанию задано в `uart.hpp`. [Настройки драйверов при компиляции](ReadMe.md#настройки-драйверов-при-компиляции)
 - Выбор делает препроцессор — ветвления во время работы нет.
 - Защищается только отдельное изменение регистра. Согласование вызовов обмена, доступа к буферам/состоянию и настройки/освобождения остаётся задачей вызывающего кода.
 - Чтение статуса, сброс флагов SR/ICR и полная инициализация регистров — всегда прямые обращения.

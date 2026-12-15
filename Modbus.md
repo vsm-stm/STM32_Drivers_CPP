@@ -22,6 +22,8 @@
 
 ## 1. Why This Is Needed and Scope
 
+`ModbusRTU_Master` sends register requests and validates replies. `ModbusRTU_Slave` passes received requests to an application parser. Both use USART with TX/RX DMA and the same CRC16. See [Master setup and request lifecycle](#8-modbus-rtu-master).
+
 `ModbusRTU_Slave` is the **transport layer** of a Modbus RTU slave on RS-485. It provides:
 
 - a USART with its own TX and RX DMA;
@@ -44,7 +46,7 @@ It is **not** a ready Modbus register map. Your parser decides everything protoc
 
 ## 2. Constant Initialization and Constructor Diagnostics
 
-Declare the object at file scope with `constinit` (or as `static constinit` inside a function). The constructor takes:
+Declare either role at file scope with `constinit` or inside a function with `static constinit`. The Slave constructor takes the following arguments.
 
 - `USART::_N::instance`;
 - baud rate;
@@ -54,9 +56,9 @@ Declare the object at file scope with `constinit` (or as `static constinit` insi
 
 | Family | DMA argument |
 | --- | --- |
-| F4/F7 | Named route such as `USART::_3::DMA::TX_DMA1_Stream3` — it already encodes controller, stream, channel and direction. |
-| L0 | Named route such as `USART::_1::DMA::TX_DMA1_Channel2`. |
-| G0/G4 | Physical channel address such as `DMA1_Channel2_BASE`. USART supplies the DMAMUX request IDs. |
+| F4/F7 | Named route from the selected USART's `DMA` definitions. Each route identifies the controller, stream, channel and direction. |
+| L0 | Named route from the selected USART's `DMA` definitions. |
+| G0/G4 | Base address of the selected physical DMA channel. USART supplies the DMAMUX request ID for each direction. |
 
 What happens with a wrong argument:
 
@@ -166,90 +168,40 @@ Handlers never wait and never change the IRQ registry or NVIC.
 
 ## 6. Usage Examples
 
-- [A complete application parser and reply-buffer cancellation](#a-complete-application-parser-and-reply-buffer-cancellation)
-
-Setup and main loop (F4, USART3):
-
-```cpp
-#include "Modbus-slave.hpp"
-
-constinit ModbusRTU_Slave bus(USART::_3::instance, 19200,
-    USART::_3::TX::PD8, USART::_3::RX::PD9,
-    PIN(GPIOD_BASE, 2),                    // DE
-    USART::_3::DMA::TX_DMA1_Stream3,
-    USART::_3::DMA::RX_DMA1_Stream1);
-
-void parse_request(uint8_t* data, uint32_t len)
-{
-    // main context; len already excludes CRC.
-    // Check address / function / broadcast here.
-    // Do not keep `data` after returning.
-}
-
-int main()
-{
-    // ... successful System/RCC initialization ...
-    bus.SetRxParse(parse_request);
-    if (bus.SetUp(ModbusRTU_Slave::FrameFormat::E8_1) != SysInitStatus::InitOK) {
-        // handle the error
-    }
-    for (;;) {
-        bus.Rx_Process();
-    }
-}
-```
-
-Sending a reply (usually from inside the parser):
-
-```cpp
-uint8_t* reply = bus.GetTxBufferPtr();
-if (reply) {
-    reply[0] = 1;   // slave address; the content is up to the application
-    reply[1] = 3;
-    reply[2] = 0;
-    SysStatus sent = bus.SendData(3);   // appends CRC and starts DMA
-    // OK = started, not finished on the wire
-}
-
-// Changed your mind before SendData():
-SysStatus cancelled = bus.CancelTxBuffer();
-```
-
----
-
 ### A complete application parser and reply-buffer cancellation
 
-This is an illustrative custom function 0x41 echo, not a standard register-map implementation. The parser runs from Rx_Process in main; len already excludes CRC. It checks address/function/length before reserving the TX buffer. A broadcast must be handled according to the function policy without sending a reply. CRC is appended by SendData. A failed start retains the reservation; this example explicitly cancels it instead of silently leaking the buffer. Both DMA routes are mandatory, and physical TC releases DE/buffer ownership. Do not call inherited USART send functions: protected inheritance intentionally hides them.
+The application header `modbus_board.hpp` supplies the USART instance, baud rate, pins, DMA routes and this slave's address. The parser below echoes a request with the example function code `0x41`. It filters by address and function before reserving the reply buffer. The parser receives a frame with its CRC already removed. `SendData()` appends the CRC. If the send fails to start, `CancelTxBuffer()` releases the reservation.
 
 ```cpp
 #include "Modbus-slave.hpp"
+#include "modbus_board.hpp"
 #include <cstring>
-using U = USART::_1;
-#if defined(STM32G0) || defined(STM32G4)
-constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
-    PIN(GPIOB_BASE, 0), DMA1_Channel4_BASE, DMA1_Channel5_BASE);
-#elif defined(STM32L0)
-constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
-    PIN(GPIOB_BASE, 0), U::DMA::TX_DMA1_Channel2, U::DMA::RX_DMA1_Channel3);
-#else
-constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
-    PIN(GPIOB_BASE, 0), U::DMA::TX_DMA2_Stream7, U::DMA::RX_DMA2_Stream5);
-#endif
-void Parse(uint8_t* request, uint32_t length) {
-    if (length < 2 || length > 254 || request[0] != 0x11 || request[1] != 0x41) return;
+
+constinit ModbusRTU_Slave slave(modbus_port, modbus_baud,
+    modbus_tx, modbus_rx, modbus_direction, modbus_tx_dma, modbus_rx_dma);
+
+void Parse(uint8_t* request, uint32_t length)
+{
+    if (length < 2 || length > 254 ||
+        request[0] != modbus_unit_id || request[1] != 0x41) return;
+
     uint8_t* reply = slave.GetTxBufferPtr();
     if (!reply) return;
     std::memcpy(reply, request, length);
-    if (slave.SendData(length) != SysStatus::OK &&
-        slave.CancelTxBuffer() != SysStatus::OK)
-        System::DebugTrap("Modbus response");
+    if (slave.SendData(length) != SysStatus::OK)
+        slave.CancelTxBuffer();
 }
-void Setup() {
+
+SysInitStatus SetUpSlave()   // After System and RCC initialization.
+{
     slave.SetRxParse(Parse);
-    if (slave.SetUp(ModbusRTU_Slave::FrameFormat::E8_1) != SysInitStatus::InitOK)
-        System::DebugTrap("Modbus");
+    return slave.SetUp(ModbusRTU_Slave::FrameFormat::E8_1);
 }
-void Poll() { slave.Rx_Process(); }
+
+void PollSlave()              // Call in main after successful setup.
+{
+    slave.Rx_Process();
+}
 ```
 
 ---
@@ -268,84 +220,134 @@ void Poll() { slave.Rx_Process(); }
 
 ## 8. Modbus RTU Master
 
-[ModbusRTU_Master](Interfaces/Modbus-master.hpp) accepts one unicast request at a time. The existing CMake module still builds the slave only. The master uses USART TX/RX DMA and an optional shared DE and active-low RE pin. Pass a free-running millisecond counter callable from IRQ and main. Call `SetUp()` once after System and RCC initialization. Keep the object in DMA-accessible RAM.
+`ModbusRTU_Master` initiates one request at a time and completes it when the application calls `Process()`. The application supplies the slave address and register offsets and decides when to send the next request. The public interface is in [Modbus-master.hpp](Interfaces/Modbus-master.hpp).
 
-| Request | Function | Data |
-| --- | --- | --- |
-| `Read(slave, address, count, values, timeout_ms)` | 0x03 | 1–125 holding registers |
-| `Read(slave, address, count, values, timeout_ms, Master::ReadType::Input)` | 0x04 | 1–125 input registers |
-| `WriteSingleRegister(slave, address, value, timeout_ms)` | 0x06 | One word |
-| `WriteMultipleRegisters(slave, address, count, values, timeout_ms)` | 0x10 | 1–123 words |
+### Build and setup
 
-Use slave IDs 1–247, zero-based 16-bit addresses and a nonzero response timeout. A range must end at or below 65535. `SysStatus::OK` means the request started. Rejected calls preserve the previous result. Writes copy the input before returning. Keep the read destination valid until completion. Only a verified reply updates it.
+1. Enable `MODBUS` to pull in UART, DMA, CRC16 and the `Interfaces` include directory. The module currently builds the Slave source only. With `stm32_cmake_base`, add the Master source to `driver_sources` in `project.json`. With another build system, compile `Modbus-master.cpp` once in the application target.
 
-`Process()` runs independently in main. DMA completion enables USART TC. At TC the master releases DE, starts timing and arms RX. IDLE ends a frame. The receive IRQ records the time, so a delayed poll can still accept an on-time reply. At or beyond the deadline the result is `Timeout`. An unfinished receive is discarded with `AbortRx()`. The response timeout excludes transmission. IRQ and DMA handlers for a port must not preempt each other.
+   ```json
+   "drivers": ["MODBUS"],
+   "driver_sources": ["Drivers/Interfaces/Modbus-master.cpp"]
+   ```
 
-`GetResult()` returns a snapshot with status, function, slave, address, count and exception_code. The status starts at `Idle`, becomes `Busy` and holds `OK`, `Timeout`, `CRC_Error`, `UART_Error`, `InvalidResponse` or `Exception` until the next accepted request. Inspect `exception_code` for `Exception`. An unexpected address, function, length or write echo ends the request with `InvalidResponse` after CRC validation.
+2. Select the USART instance, its TX/RX pins and both DMA routes using the family rules in [section 2](#2-constant-initialization-and-constructor-diagnostics). Pass a free-running millisecond counter callable from main and IRQ, for example `System::GetTick`. The optional direction pin controls shared DE and active-low RE. High enables transmission and low enables reception. Pass `PIN{}` if direction is controlled outside the driver.
+3. Place the Master object in RAM accessible to the selected DMA. It has one internal 256-byte frame buffer reused for TX and RX. On F7 the buffer is cache-line aligned and USART handles cache maintenance.
+4. After initializing System and RCC, call `SetUp(format)` and check for `SysInitStatus::InitOK`. Match the baud rate, parity and stop bits to the bus. The formats are listed in [section 3](#3-initialization-and-line-format). Calling `SetUp()` without a format selects 8N1.
 
-The application owns the inter-frame delay and retries. IDLE can split a frame with internal pauses. The master does not enforce t1.5 or t3.5. After a timeout, allow for late replies before repeating a request. RTU has no transaction ID. See the [function definitions](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf) and [serial line guide](https://www.modbus.org/file/secure/modbusoverserial.pdf).
-
-### Application FSM
-
-The [MAX300 example](https://inomaxtechnology.ru/upload/iblock/ec6/_-_-INOMAX-_-MAX300_V25R_2024.pdf#page=48) uses slave 1 at 19200 baud and a 10 ms application delay. The outer FSM sends, waits and parses. The inner step alternates between raw output frequency and drive status. It repeats the same read on failure. Only this FSM submits requests. `RunLoop` receives an initialized master.
+In `modbus_board.hpp`, bind `modbus_port` to the selected `USART::Instance` by `constexpr` reference and define `modbus_baud` as a constant baud rate. Define `modbus_tx`, `modbus_rx` and `modbus_direction` as `constexpr PIN` values and both DMA selections as `constexpr USART::DMAReq`. Use the Master or Slave example for a given USART.
 
 ```cpp
 #include "Modbus-master.hpp"
+#include "modbus_board.hpp"
 
 using Master = ModbusRTU_Master;
-enum class State { SendCommand, Wait, Parse };
-enum class Step { Frequency, DriveStatus };
 
-struct PollDrive {
-    State state = State::SendCommand;
-    Step step = Step::Frequency;
-    uint32_t last_ms = 0;
-    uint16_t word = 0, frequency = 0, drive_status = 0;
-    SysStatus start = SysStatus::NotInit;
-    Master::Result last{};
+constinit Master bus(modbus_port, modbus_baud, modbus_tx, modbus_rx,
+    modbus_tx_dma, modbus_rx_dma, System::GetTick, modbus_direction);
 
-    void Run(Master& bus, uint32_t now)
-    {
-        switch (state) {
-        case State::SendCommand:
-            if (now - last_ms < 10) return;
-            start = bus.Read(1, step == Step::Frequency ? 221 : 240, 1, &word, 100);
-            if (start == SysStatus::OK) state = State::Wait;
-            else last_ms = now;
-            break;
-
-        case State::Wait:
-            last = bus.GetResult();
-            if (last.status != Master::Status::Busy) state = State::Parse;
-            break;
-
-        case State::Parse:
-            if (last.status == Master::Status::OK) {
-                if (step == Step::Frequency) {
-                    frequency = word;
-                    step = Step::DriveStatus;
-                } else {
-                    drive_status = word;
-                    step = Step::Frequency;
-                }
-            }
-            last_ms = now;
-            state = State::SendCommand;
-            break;
-        }
-    }
-};
-
-void RunLoop(Master& bus)
+SysInitStatus SetUpMaster()   // After System and RCC initialization.
 {
-    PollDrive drive;
-    drive.last_ms = System::GetTick();
+    return bus.SetUp(Master::FrameFormat::E8_1);
+}
+```
+
+`DeInit()` is declared in the Master header but has no implementation in this checkout. The Master examples initialize once at startup and keep the object for the lifetime of the program.
+
+### Requests and buffer ownership
+
+| Call | Function | Count and buffer |
+| --- | --- | --- |
+| `Read(slave, address, count, values, timeout_ms)` | `0x03` Read Holding Registers | 1–125 writable words |
+| `Read(slave, address, count, values, timeout_ms, Master::ReadType::Input)` | `0x04` Read Input Registers | 1–125 writable words |
+| `WriteSingleRegister(slave, address, value, timeout_ms)` | `0x06` Write Single Register | One word passed by value |
+| `WriteMultipleRegisters(slave, address, count, values, timeout_ms)` | `0x10` Write Multiple Registers | 1–123 readable words, copied before return |
+
+Use slave IDs 1–247 and a nonzero response timeout in milliseconds. Register addresses are zero-based 16-bit offsets. The last address, `address + count - 1`, must fit in 16 bits. Broadcasts and functions outside the table are unavailable through the Master API.
+
+Keep a read destination writable until the request reaches a final status. `Process()` fills it only after validating the whole response. Register words are returned as `uint16_t` values. Interpretation of those words, including multi-register values, belongs to the application. Write inputs may be reused immediately after the start call returns.
+
+| Start result | Meaning |
+| --- | --- |
+| `SysStatus::OK` | The request was accepted and TX DMA started. The transaction is now `Busy`. |
+| `SysStatus::Busy` | A previous request is still in progress. Call `Process()` to advance it. |
+| `SysStatus::NotInit` | USART setup has not completed. |
+| `SysStatus::Error` | A request argument is invalid or the transfer could not be started. |
+
+A rejected start preserves `GetResult()` for the previous request. Check the start status before treating the next `GetResult()` as a result for the new request.
+
+### From TX to the final result
+
+1. The start method encodes the request, appends the CRC, raises DE if configured and starts TX DMA.
+2. DMA TX completion enables USART TC. At TC the last stop bit has left the line. The driver switches to receive, timestamps the start of the response window and arms RX DMA.
+3. UART IDLE ends normal reception. The RX completion handler records the timestamp, and `Process()` validates the frame in main. A complete frame that arrived before the deadline can be processed after it. A frame completed at or after the deadline yields `Timeout`. On an expired wait without a response, `Process()` stops RX. The response timeout starts at TC and covers the whole reply up to receive completion.
+4. Call `GetResult()` after `Process()`. It returns a copy of `status`, `function`, `slave`, `address`, `count` and `exception_code`. The result stays available until the next accepted request. Treat `address` and `count` as request metadata. For `0x06` the count is one.
+
+Call the request methods, `Process()` and `GetResult()` from the same main-loop context. IRQ handlers timestamp and publish transport events. The application handles the completed result in main. USART and its DMA IRQ handlers must run at priorities that prevent them from preempting one another.
+
+| Result status | Meaning |
+| --- | --- |
+| `Idle` | No request has been accepted yet. |
+| `Busy` | The request is transmitting, awaiting RX or awaiting processing in main. |
+| `OK` | The response passed validation. A read updated the caller's buffer. A write echoed the requested address and the expected value (`0x06`) or count (`0x10`). |
+| `Timeout` | A complete response was unavailable before the deadline. |
+| `CRC_Error` | The response CRC did not match. |
+| `UART_Error` | USART or DMA reported an error, or RX could not be started. |
+| `InvalidResponse` | The frame size, overflow flag, slave ID, function, register byte count or write echo did not pass validation. |
+| `Exception` | The slave replied with the requested function code plus bit 7 and a nonzero `exception_code`. |
+
+### Main-loop polling example
+
+Pass the address, range and timing from the application. This loop reads two registers at a time and consumes the result once. Call it after successful setup. Choose an interval that accommodates the required bus silence and, after a timeout, possible late replies. This example repeats reads only. Decide separately whether a write can be repeated after an uncertain result.
+
+```cpp
+void RunPolling(Master& bus, uint8_t unit_id, uint16_t first_register,
+                Master::ReadType type, uint32_t timeout_ms, uint32_t interval_ms)
+{
+    uint16_t values[2]{};
+    bool waiting = false;
+    uint32_t last_attempt_ms = System::GetTick();
+
     for (;;) {
         bus.Process();
-        drive.Run(bus, System::GetTick());
+        const uint32_t now = System::GetTick();
+
+        if (waiting) {
+            const auto result = bus.GetResult();
+            if (result.status != Master::Status::Busy) {
+                waiting = false;
+                last_attempt_ms = now;
+                if (result.status == Master::Status::OK) {
+                    // Use values[0] and values[1].
+                } else {
+                    // Report result.status and result.exception_code.
+                }
+            }
+        } else if (now - last_attempt_ms >= interval_ms) {
+            const auto start = bus.Read(unit_id, first_register, 2, values, timeout_ms, type);
+            waiting = start == SysStatus::OK;
+            last_attempt_ms = now;
+            // Handle start separately if the request was rejected.
+        }
+
+        // Run other main-loop work here.
     }
 }
 ```
+
+For a single write or a block write, replace the `Read()` call with one of the following. The same poll loop waits for `GetResult()` to leave `Busy` and checks the write result. Supply `words` and `word_count` from application data for a block write.
+
+```cpp
+// Write one register.
+auto start = bus.WriteSingleRegister(unit_id, first_register, value, timeout_ms);
+```
+
+```cpp
+// Write a block of registers.
+auto start = bus.WriteMultipleRegisters(unit_id, first_register, word_count, words, timeout_ms);
+```
+
+UART IDLE can split a reply containing a pause of about one character. The driver leaves t1.5/t3.5 timing, retries and recovery from late replies to the application. RTU has no transaction ID, so a late reply with matching fields can be mistaken for the reply to a later request. See the [function definitions](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf) and [serial line guide](https://www.modbus.org/file/secure/modbusoverserial.pdf).
 
 ---
 
@@ -377,6 +379,8 @@ void RunLoop(Master& bus)
 
 ## 1. Зачем это нужно и область ответственности
 
+`ModbusRTU_Master` отправляет запросы к регистрам и проверяет ответы. `ModbusRTU_Slave` передаёт принятые запросы парсеру приложения. Оба используют USART с DMA TX/RX и общую CRC16. Настройка ведущего и порядок обмена описаны в [разделе 8](#8-ведущий-modbus-rtu).
+
 `ModbusRTU_Slave` — **транспортный уровень** ведомого Modbus RTU на RS-485. Он даёт:
 
 - USART с собственными DMA на передачу и приём;
@@ -399,7 +403,7 @@ void RunLoop(Master& bus)
 
 ## 2. Постоянная инициализация и диагностика конструктора
 
-Объявляйте объект глобально с `constinit` (или как `static constinit` внутри функции). Конструктор принимает:
+Объявляйте объект Master или Slave глобально с `constinit` либо внутри функции с `static constinit`. Ниже параметры конструктора Slave.
 
 - `USART::_N::instance`;
 - скорость;
@@ -409,9 +413,9 @@ void RunLoop(Master& bus)
 
 | Семейство | Аргумент DMA |
 | --- | --- |
-| F4/F7 | Именованный маршрут, например `USART::_3::DMA::TX_DMA1_Stream3` — в нём уже закодированы контроллер, поток, канал и направление. |
-| L0 | Именованный маршрут, например `USART::_1::DMA::TX_DMA1_Channel2`. |
-| G0/G4 | Адрес физического канала, например `DMA1_Channel2_BASE`. Номера запросов DMAMUX выбирает USART. |
+| F4/F7 | Именованный маршрут из `DMA` выбранного USART. Он задаёт контроллер, поток, канал и направление. |
+| L0 | Именованный маршрут из `DMA` выбранного USART. |
+| G0/G4 | Базовый адрес выбранного физического канала DMA. USART подставляет номер запроса DMAMUX для каждого направления. |
 
 Что происходит при неверном аргументе:
 
@@ -425,27 +429,6 @@ void RunLoop(Master& bus)
 ---
 
 ## 3. Инициализация
-
-```cpp
-// F4: маршрут DMA однозначно задаёт направление, контроллер и поток.
-constinit ModbusRTU_Slave bus(USART::_3::instance, 19200,
-    USART::_3::TX::PD8, USART::_3::RX::PD9,
-    PIN(GPIOD_BASE, 2),                    // DE
-    USART::_3::DMA::TX_DMA1_Stream3,
-    USART::_3::DMA::RX_DMA1_Stream1);
-
-void parse_request(uint8_t* data, uint32_t len)
-{
-    // Контекст main, len уже без CRC. Проверить адрес/функцию/broadcast.
-    // Нельзя сохранять data для использования после следующего приёма.
-}
-
-// После System/RCC:
-bus.SetRxParse(parse_request);
-SysInitStatus init = bus.SetUp(ModbusRTU_Slave::FrameFormat::E8_1);
-// Основной цикл при успешном init:
-// for (;;) { bus.Rx_Process(); }
-```
 
 Порядок вызовов:
 
@@ -555,90 +538,40 @@ SysStatus cancelled = bus.CancelTxBuffer();
 
 ## 6. Примеры использования
 
-- [Полный парсер приложения и отмена подготовленного ответа](#полный-парсер-приложения-и-отмена-подготовленного-ответа)
-
-Настройка и основной цикл (F4, USART3):
-
-```cpp
-#include "Modbus-slave.hpp"
-
-constinit ModbusRTU_Slave bus(USART::_3::instance, 19200,
-    USART::_3::TX::PD8, USART::_3::RX::PD9,
-    PIN(GPIOD_BASE, 2),                    // DE
-    USART::_3::DMA::TX_DMA1_Stream3,
-    USART::_3::DMA::RX_DMA1_Stream1);
-
-void parse_request(uint8_t* data, uint32_t len)
-{
-    // Контекст main; len уже без CRC.
-    // Здесь проверить адрес / функцию / broadcast.
-    // Не сохранять data после возврата.
-}
-
-int main()
-{
-    // ... успешная инициализация System/RCC ...
-    bus.SetRxParse(parse_request);
-    if (bus.SetUp(ModbusRTU_Slave::FrameFormat::E8_1) != SysInitStatus::InitOK) {
-        // обработка ошибки
-    }
-    for (;;) {
-        bus.Rx_Process();
-    }
-}
-```
-
-Отправка ответа (обычно изнутри парсера):
-
-```cpp
-uint8_t* reply = bus.GetTxBufferPtr();
-if (reply) {
-    reply[0] = 1;   // адрес; содержимое определяет приложение
-    reply[1] = 3;
-    reply[2] = 0;
-    SysStatus sent = bus.SendData(3);   // добавит CRC и запустит DMA
-    // OK = запуск, а не завершение на линии
-}
-
-// Передумали до SendData():
-SysStatus cancelled = bus.CancelTxBuffer();
-```
-
----
-
 ### Полный парсер приложения и отмена подготовленного ответа
 
-Это пример пользовательской echo-функции 0x41, а не готовая стандартная карта регистров. Парсер вызывается Rx_Process в main; len уже без CRC. Адрес, функция и длина проверяются до резервирования TX-буфера. Broadcast обрабатывается по правилам конкретной функции без ответа. CRC дописывает SendData. Неуспешный запуск сохраняет резервирование; здесь оно явно отменяется, чтобы не оставить буфер занятым. Оба DMA обязательны, физический TC освобождает DE/буфер. Унаследованные USART-send не вызываются: protected-наследование специально скрывает их.
+В заголовке приложения `modbus_board.hpp` задаются экземпляр USART, скорость, выводы, маршруты DMA и адрес ведомого. Парсер возвращает эхо на запрос с условным кодом функции `0x41`. Он проверяет адрес и функцию до резервирования буфера ответа. Парсер получает кадр без CRC, а `SendData()` добавляет CRC при отправке. Если отправка не запустилась, `CancelTxBuffer()` освобождает резервирование.
 
 ```cpp
 #include "Modbus-slave.hpp"
+#include "modbus_board.hpp"
 #include <cstring>
-using U = USART::_1;
-#if defined(STM32G0) || defined(STM32G4)
-constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
-    PIN(GPIOB_BASE, 0), DMA1_Channel4_BASE, DMA1_Channel5_BASE);
-#elif defined(STM32L0)
-constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
-    PIN(GPIOB_BASE, 0), U::DMA::TX_DMA1_Channel2, U::DMA::RX_DMA1_Channel3);
-#else
-constinit ModbusRTU_Slave slave(U::instance, 19200, U::TX::PB6, U::RX::PB7,
-    PIN(GPIOB_BASE, 0), U::DMA::TX_DMA2_Stream7, U::DMA::RX_DMA2_Stream5);
-#endif
-void Parse(uint8_t* request, uint32_t length) {
-    if (length < 2 || length > 254 || request[0] != 0x11 || request[1] != 0x41) return;
+
+constinit ModbusRTU_Slave slave(modbus_port, modbus_baud,
+    modbus_tx, modbus_rx, modbus_direction, modbus_tx_dma, modbus_rx_dma);
+
+void Parse(uint8_t* request, uint32_t length)
+{
+    if (length < 2 || length > 254 ||
+        request[0] != modbus_unit_id || request[1] != 0x41) return;
+
     uint8_t* reply = slave.GetTxBufferPtr();
     if (!reply) return;
     std::memcpy(reply, request, length);
-    if (slave.SendData(length) != SysStatus::OK &&
-        slave.CancelTxBuffer() != SysStatus::OK)
-        System::DebugTrap("Modbus response");
+    if (slave.SendData(length) != SysStatus::OK)
+        slave.CancelTxBuffer();
 }
-void Setup() {
+
+SysInitStatus SetUpSlave()   // После инициализации System и RCC.
+{
     slave.SetRxParse(Parse);
-    if (slave.SetUp(ModbusRTU_Slave::FrameFormat::E8_1) != SysInitStatus::InitOK)
-        System::DebugTrap("Modbus");
+    return slave.SetUp(ModbusRTU_Slave::FrameFormat::E8_1);
 }
-void Poll() { slave.Rx_Process(); }
+
+void PollSlave()              // Вызывать из main после успешной настройки.
+{
+    slave.Rx_Process();
+}
 ```
 
 ---
@@ -657,93 +590,134 @@ void Poll() { slave.Rx_Process(); }
 
 ## 8. Ведущий Modbus RTU
 
-[ModbusRTU_Master](Interfaces/Modbus-master.hpp) выполняет один адресный запрос за раз. Модуль CMake по-прежнему собирает только Slave. Для Master нужны DMA TX/RX и функция миллисекунд, доступная из прерываний и основного цикла. Общий вывод DE и инверсного RE опционален. Разместите объект в доступной для DMA памяти и вызовите `SetUp()` после инициализации System и RCC.
+`ModbusRTU_Master` запускает один запрос за раз и завершает его при вызове `Process()`. Приложение задаёт адрес ведомого, смещения регистров и момент отправки следующего запроса. Публичный интерфейс описан в [Modbus-master.hpp](Interfaces/Modbus-master.hpp).
 
-| Вызов | Функция | Данные |
-| --- | --- | --- |
-| `Read(slave, address, count, values, timeout_ms)` | 0x03 | 1–125 регистров Holding |
-| `Read(slave, address, count, values, timeout_ms, Master::ReadType::Input)` | 0x04 | 1–125 регистров Input |
-| `WriteSingleRegister(slave, address, value, timeout_ms)` | 0x06 | Одно слово |
-| `WriteMultipleRegisters(slave, address, count, values, timeout_ms)` | 0x10 | 1–123 слова |
+### Подключение и настройка
 
-Адрес устройства 1–247. Адреса регистров отсчитываются от нуля, последний адрес диапазона не должен превышать 65535. Тайм-аут ответа задаётся в миллисекундах и должен быть больше нуля. `SysStatus::OK` подтверждает запуск. Отказ в запуске сохраняет предыдущий результат. Данные для записи копируются при вызове. Массив для чтения должен оставаться доступным до завершения запроса. Обновление массива происходит только после успешной проверки ответа.
+1. Включите `MODBUS`. Модуль подключает UART, DMA, CRC16 и каталог заголовков `Interfaces`. Сейчас он собирает только исходник Slave. В проекте на `stm32_cmake_base` добавьте исходник Master в `driver_sources` файла `project.json`. В другой системе сборки добавьте `Modbus-master.cpp` один раз в цель приложения.
 
-Вызывайте `Process()` независимо от состояния приложения. После завершения DMA TX включается прерывание USART TC. По TC ведущий снимает DE, запоминает время начала ожидания и запускает RX. Граница кадра определяется по IDLE. IRQ фиксирует время завершения приёма, поэтому поздний вызов `Process()` не меняет результат своевременного ответа. При достижении тайм-аута `Process()` отменяет незавершённый приём через `AbortRx()`. Время передачи запроса в тайм-аут ответа не входит. Обработчики прерываний одного USART и его DMA не должны вытеснять друг друга.
+   ```json
+   "drivers": ["MODBUS"],
+   "driver_sources": ["Drivers/Interfaces/Modbus-master.cpp"]
+   ```
 
-`GetResult()` возвращает копию полей `status`, `function`, `slave`, `address`, `count`, `exception_code`. Начальное состояние — `Idle`, во время обмена — `Busy`. Итог сохраняется до следующего принятого запроса.
+2. Выберите экземпляр USART, его выводы TX/RX и оба маршрута DMA по правилам из [раздела 2](#2-постоянная-инициализация-и-диагностика-конструктора). Передайте функцию счётчика миллисекунд, доступную из main и IRQ, например `System::GetTick`. Опциональный выход управления соединяется с DE и инверсным RE. Высокий уровень включает передачу, низкий — приём. Передайте `PIN{}`, если направлением управляет внешний узел.
+3. Разместите объект Master в ОЗУ, доступном выбранному DMA. Внутренний буфер кадра на 256 байт сначала используется для TX, затем для RX. На F7 буфер выровнен по кеш-линии, операции с кешем выполняет USART.
+4. После инициализации System и RCC вызовите `SetUp(формат)` и проверьте `SysInitStatus::InitOK`. Скорость, чётность и стоп-биты должны совпадать у всех участников шины. Форматы перечислены в [разделе 3](#3-инициализация). Без аргумента `SetUp()` выбирает 8N1.
 
-| Статус | Значение |
-| --- | --- |
-| `OK` | Ответ проверен, данные чтения доступны |
-| `Timeout` | Приём не завершился до истечения тайм-аута |
-| `CRC_Error` | Контрольная сумма не совпала |
-| `UART_Error` | Ошибка USART, DMA или запуска приёма |
-| `InvalidResponse` | Ошибка длины, адреса, функции или подтверждения записи |
-| `Exception` | Ведомый вернул исключение, код находится в `exception_code` |
-
-Приложение управляет повторами и паузой между запросами. Внутрикадровая пауза может вызвать IDLE и разделить ответ. Драйвер не контролирует t1.5 и t3.5. После тайм-аута учитывайте возможность запоздалого ответа при выборе задержки повтора. В RTU нет идентификатора транзакции. См. [описание функций](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf) и [интервалы RTU](https://www.modbus.org/file/secure/modbusoverserial.pdf).
-
-### Пример FSM приложения
-
-В [примере для MAX300](https://inomaxtechnology.ru/upload/iblock/ec6/_-_-INOMAX-_-MAX300_V25R_2024.pdf#page=48) приняты адрес 1, скорость 19200 бод и пауза приложения 10 мс. Внешний автомат проходит три состояния `SendCommand → Wait → Parse`. Внутренний шаг выбирает регистр выходной частоты или состояния. Значения хранятся без пересчёта. При ошибке приложение повторяет тот же запрос после паузы. Запросы отправляет только этот автомат. В `RunLoop` передаётся уже настроенный Master.
+В `modbus_board.hpp` объявите `modbus_port` как `constexpr`-ссылку на выбранный `USART::Instance`, а `modbus_baud` как константу скорости. Выводы `modbus_tx`, `modbus_rx` и `modbus_direction` имеют тип `constexpr PIN`, а обе привязки DMA — `constexpr USART::DMAReq`. Для одного USART выберите одну роль.
 
 ```cpp
 #include "Modbus-master.hpp"
+#include "modbus_board.hpp"
 
 using Master = ModbusRTU_Master;
-enum class State { SendCommand, Wait, Parse };
-enum class Step { Frequency, DriveStatus };
 
-struct PollDrive {
-    State state = State::SendCommand;
-    Step step = Step::Frequency;
-    uint32_t last_ms = 0;
-    uint16_t word = 0, frequency = 0, drive_status = 0;
-    SysStatus start = SysStatus::NotInit;
-    Master::Result last{};
+constinit Master bus(modbus_port, modbus_baud, modbus_tx, modbus_rx,
+    modbus_tx_dma, modbus_rx_dma, System::GetTick, modbus_direction);
 
-    void Run(Master& bus, uint32_t now)
-    {
-        switch (state) {
-        case State::SendCommand:
-            if (now - last_ms < 10) return;
-            start = bus.Read(1, step == Step::Frequency ? 221 : 240, 1, &word, 100);
-            if (start == SysStatus::OK) state = State::Wait;
-            else last_ms = now;
-            break;
-
-        case State::Wait:
-            last = bus.GetResult();
-            if (last.status != Master::Status::Busy) state = State::Parse;
-            break;
-
-        case State::Parse:
-            if (last.status == Master::Status::OK) {
-                if (step == Step::Frequency) {
-                    frequency = word;
-                    step = Step::DriveStatus;
-                } else {
-                    drive_status = word;
-                    step = Step::Frequency;
-                }
-            }
-            last_ms = now;
-            state = State::SendCommand;
-            break;
-        }
-    }
-};
-
-void RunLoop(Master& bus)
+SysInitStatus SetUpMaster()   // После инициализации System и RCC.
 {
-    PollDrive drive;
-    drive.last_ms = System::GetTick();
+    return bus.SetUp(Master::FrameFormat::E8_1);
+}
+```
+
+`DeInit()` объявлен в заголовке Master, но в текущей версии у него нет реализации. В примерах Master настраивается один раз при запуске и работает до конца выполнения программы.
+
+### Запросы и время жизни буферов
+
+| Вызов | Функция | Количество и буфер |
+| --- | --- | --- |
+| `Read(slave, address, count, values, timeout_ms)` | `0x03` Чтение Holding Registers | 1–125 слов в буфере для результата |
+| `Read(slave, address, count, values, timeout_ms, Master::ReadType::Input)` | `0x04` Чтение Input Registers | 1–125 слов в буфере для результата |
+| `WriteSingleRegister(slave, address, value, timeout_ms)` | `0x06` Запись одного регистра | Одно слово передаётся по значению |
+| `WriteMultipleRegisters(slave, address, count, values, timeout_ms)` | `0x10` Запись нескольких регистров | 1–123 слова копируются при вызове |
+
+Адрес ведомого — от 1 до 247. Тайм-аут ответа задаётся в миллисекундах и должен быть больше нуля. Адрес регистра — 16-битное смещение от нуля. Последний адрес диапазона `address + count - 1` должен помещаться в 16 бит. Master поддерживает только адресные запросы и функции из таблицы.
+
+Буфер чтения должен оставаться доступным для записи до конечного статуса. `Process()` заполняет его значениями `uint16_t` после проверки всего ответа. Приложение интерпретирует эти слова, в том числе значения из нескольких регистров. Буфер с данными для записи можно переиспользовать сразу после возврата из функции запуска.
+
+| Результат запуска | Значение |
+| --- | --- |
+| `SysStatus::OK` | Запрос принят, DMA TX запущен. Статус обмена стал `Busy`. |
+| `SysStatus::Busy` | Предыдущий запрос ещё выполняется. Продолжайте вызывать `Process()`. |
+| `SysStatus::NotInit` | Настройка USART не завершена. |
+| `SysStatus::Error` | Недопустимый аргумент или отказ при запуске передачи. |
+
+При отказе `GetResult()` сохраняет результат предыдущего запроса. Привязывайте новый результат к запросу только после `SysStatus::OK`.
+
+### От передачи до получения результата
+
+1. Функция запуска собирает кадр, добавляет CRC, поднимает DE при наличии вывода и запускает DMA TX.
+2. По завершении DMA TX включается прерывание USART TC. TC означает, что последний стоп-бит ушёл на линию. Драйвер переключает направление на приём, фиксирует начало отсчёта тайм-аута и запускает DMA RX.
+3. Штатный приём заканчивается по UART IDLE. IRQ завершения приёма фиксирует время, а `Process()` в main проверяет кадр. Если кадр принят до истечения тайм-аута, поздний вызов `Process()` его не отклоняет. Кадр, завершившийся в момент истечения тайм-аута или позже, даёт `Timeout`. Если время вышло, а кадр не завершился, `Process()` останавливает RX. Тайм-аут отсчитывается от TC до завершения приёма всего ответа.
+4. После `Process()` вызовите `GetResult()`. Он возвращает копию полей `status`, `function`, `slave`, `address`, `count` и `exception_code`. Итог доступен до следующего принятого запроса. Поля `address` и `count` описывают исходный запрос. Для `0x06` количество равно одному.
+
+Запускайте запросы и вызывайте `Process()` и `GetResult()` из одного основного цикла. IRQ фиксируют транспортные события и их время. Приложение обрабатывает готовый результат в main. Приоритеты прерываний USART и его DMA должны исключать взаимное вытеснение.
+
+| Статус обмена | Значение |
+| --- | --- |
+| `Idle` | Ни одного запроса ещё не принято. |
+| `Busy` | Идёт передача, ожидание ответа или ожидание обработки в main. |
+| `OK` | Ответ проверен. При чтении заполнен буфер приложения. При записи ведомый подтвердил адрес и значение (`0x06`) либо количество (`0x10`). |
+| `Timeout` | Полный ответ не был получен до истечения тайм-аута. |
+| `CRC_Error` | CRC ответа не совпал. |
+| `UART_Error` | Ошибка USART, DMA или запуска RX. |
+| `InvalidResponse` | Переполнение буфера или неверная длина кадра, адрес ведомого, функция, число байт регистров либо подтверждение записи. |
+| `Exception` | Ведомый вернул функцию с установленным битом 7 и ненулевой `exception_code`. |
+
+### Пример опроса в основном цикле
+
+Адрес ведомого, диапазон регистров и интервалы передаёт приложение. Цикл читает по два регистра и обрабатывает каждый результат один раз. Запускайте его после успешного `SetUp()`. Выберите интервал с учётом паузы на линии и возможного запоздалого ответа после тайм-аута. Пример повторяет чтение. Возможность повторной записи после неопределённого результата приложение решает отдельно.
+
+```cpp
+void RunPolling(Master& bus, uint8_t unit_id, uint16_t first_register,
+                Master::ReadType type, uint32_t timeout_ms, uint32_t interval_ms)
+{
+    uint16_t values[2]{};
+    bool waiting = false;
+    uint32_t last_attempt_ms = System::GetTick();
+
     for (;;) {
         bus.Process();
-        drive.Run(bus, System::GetTick());
+        const uint32_t now = System::GetTick();
+
+        if (waiting) {
+            const auto result = bus.GetResult();
+            if (result.status != Master::Status::Busy) {
+                waiting = false;
+                last_attempt_ms = now;
+                if (result.status == Master::Status::OK) {
+                    // Использовать values[0] и values[1].
+                } else {
+                    // Обработать result.status и result.exception_code.
+                }
+            }
+        } else if (now - last_attempt_ms >= interval_ms) {
+            const auto start = bus.Read(unit_id, first_register, 2, values, timeout_ms, type);
+            waiting = start == SysStatus::OK;
+            last_attempt_ms = now;
+            // При отказе в запуске обработать start отдельно.
+        }
+
+        // Здесь выполняются остальные задачи основного цикла.
     }
 }
 ```
+
+Для записи одного регистра или блока замените вызов `Read()` на одну из функций ниже. Тот же цикл ждёт перехода `GetResult()` из `Busy` и проверяет результат записи. Массив `words` и число слов `word_count` задаёт приложение.
+
+```cpp
+// Запись одного регистра.
+auto start = bus.WriteSingleRegister(unit_id, first_register, value, timeout_ms);
+```
+
+```cpp
+// Запись блока регистров.
+auto start = bus.WriteMultipleRegisters(unit_id, first_register, word_count, words, timeout_ms);
+```
+
+UART IDLE может разделить ответ с паузой около одного символа внутри кадра. Интервалы t1.5/t3.5, повторы и обработка запоздалых ответов остаются задачей приложения. В RTU нет идентификатора транзакции, поэтому поздний ответ с совпадающими полями может быть принят за ответ на следующий запрос. См. [описание функций](https://www.modbus.org/docs/Modbus_Application_Protocol_V1_1b3.pdf) и [интервалы RTU](https://www.modbus.org/file/secure/modbusoverserial.pdf).
 
 ---
 

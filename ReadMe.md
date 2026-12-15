@@ -25,8 +25,7 @@ A C++20 library on top of CMSIS for the **STM32G0**, **STM32F4** and **STM32F7**
 
 System, GPIO and RCC also support **STM32L0/G4** with hardware selection at compilation. Main Flash is available on L0 and G4 with a matching bank map. DMA, USART, SPI, EXTI and ADC are also supported on both families. ADC supports software, EXTI and TIM triggers on L0/G4. See [ADC.md](ADC.md) and [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support).
 
-- **Core** (always built): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Optional modules:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC, CRC16.
+See [available drivers and modules](#available-drivers-and-modules) for the core, optional modules and integration instructions.
 
 The library is not a standalone CMake project: it is cloned and wired in by the [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) platform (see "Integration and build").
 
@@ -68,7 +67,7 @@ and numeric limits: [Filters.md](Filters.md).
 
 - **DMA ownership.** USART/SPI/ADC/I2C and TIM channel bindings take the DMA selection in the constructor and own their `DMA_Sx` objects. F4/F7 use named routes with controller/stream in the name; G0 takes only the physical channel, and the peripheral supplies the request ID.
 - **Interrupts.** Peripheral and DMA handlers are registered separately; no handler waits for hardware. SPI still finishes asynchronous transfers through `Process()` in the main loop.
-- **`*_USE_ATOMIC`.** `UART_USE_ATOMIC`, `SPI_USE_ATOMIC`, `ADC_USE_ATOMIC`, `TIM_USE_ATOMIC`, `I2C_USE_ATOMIC`, `DAC_USE_ATOMIC`, `DMA_USE_ATOMIC` and `EXTI_USE_ATOMIC` are set in their headers. All default to **0** (plain read-modify-write); 1 selects ST `ATOMIC_*` macros. Rebuild drivers and application after a change. Atomic single updates do not serialize a whole transfer or buffer handover. There is no CMake option.
+- **`*_USE_ATOMIC`.** Each driver can select atomic control-register updates at compile time. [Compile-time driver settings](#compile-time-driver-settings)
 - **DMA flags.** `GetIRQFlags()` returns HT/TC/errors in one ISR read; decode with `FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (FEIF is excluded in direct mode).
 - **I2C (F4/F7/G0/G4/L0).** L0 reads are limited to 255 bytes. Fast-mode Plus is available on supported I2C v2 hardware. Constructor-bound DMA, inherited callbacks, one-time setup and `DeInit()`; bus recovery is application code. Timing is computed at compile time: `SetUp<clocks, I2C::SPEED::FAST>()` takes the same `ClockSystem::Config` as RCC; before touching hardware it checks `System::APB1BusClock`. See [I2C.md](I2C.md).
 
@@ -92,40 +91,74 @@ Drivers are enabled with one line in the `project.json` of a project built on `s
 
 **Headers.** Core: `<system.hpp>`, `<rcc.hpp>`, `<gpio.hpp>`, `<flash.hpp>`, `<irq_registry.hpp>`. Optional: `<uart.hpp>`, `<spi.hpp>`, `<tim.hpp>`, … (see the commented block in the platform's `inc/main.hpp`).
 
-### Modules and verification status
+### Available drivers and modules
 
-Status from the October 2026 review: driver modules were **compiled** (debug and release, F4/F7/G0 test devices, all driver modules enabled) without warnings. Compilation does not confirm behaviour on real hardware.
+When the library is enabled, CMake always builds the core. Add optional module names to the `drivers` array. CMake resolves their dependencies automatically. Peripheral availability depends on the selected MCU. Open each driver's guide for family support and configuration.
 
-| Module | Files | F4 | F7 | G0 |
-| --- | --- | --- | --- | --- |
-| Core: System, RCC, GPIO, Flash, IRQ_Registry | `src/system.*`, `rcc.*`, `gpio.*`, `flash.*`, `irq_registry.*` | builds | builds | builds |
-| UART, SPI | `src/uart.*`, `spi.*` | builds | builds | builds |
-| TIM | `src/tim.*` | builds | builds | builds |
-| DMA | `src/dma.*` | builds | builds | builds |
-| RTC | `src/rtc.*` | builds | builds | builds |
-| EXTI | `src/exti.*` | builds | builds | builds |
-| BXCAN | `src/bxcan.*`, `src/bxcan_defs.hpp` | devices with bxCAN | devices with bxCAN | — |
-| FDCAN | `src/fdcan.*`, `src/fdcan_defs.hpp` | — | — | G0B1/G0C1 |
-| ADC | `src/adc.*` | builds | builds | builds |
-| DAC | `src/dac.*` | builds | builds | builds |
-| I2C | `src/i2c.*` | builds | builds | builds |
-| MODBUS | `Interfaces/` | builds | builds | builds |
-| CONTAINERS | `Containers/` (headers) | included | — | — |
-| FILTERS | `Filters/` (headers) | header check | header check | header check |
-| PID | `math/PID.*` | ok | not tested | not tested |
-| DSP | subset of CMSIS-DSP v1.16.2 | ok | not tested | not tested |
-| CRC16 | `crc/crc16.*` (CRC-16/MODBUS, 512-byte table by default, bitwise with `crc16_modbus_runtime`) | ok | ok | ok |
-| CRC | `crc/crc32.*` (IEEE CRC32, 1024-byte table by default, bitwise with `crc32_ieee_runtime`) | ok | ok | ok |
+| Driver or module | Purpose | Selection in `project.json` |
+| --- | --- | --- |
+| [System](System.md) | System initialization, time, cache and diagnostics | Core |
+| [RCC / ClockSystem](RCC.md) | System clock and bus prescalers | Core |
+| [GPIO](GPIO.md) | Pins and pin groups | Core |
+| [Flash](Flash.md) | Internal Flash and persistent records | Core |
+| [IRQ_Registry](IRQ_Registry.md) | Shared interrupt dispatch | Core |
+| [DMA](DMA.md) | Direct memory access | `DMA` |
+| [UART](UART.md) | USART, UART and LPUART | `UART` |
+| [SPI](SPI.md) | SPI master and slave | `SPI` |
+| [I2C](I2C.md) | I2C master | `I2C` |
+| [TIM](TIM.md) | Timers, PWM, capture and pulse generation | `TIM` |
+| [RTC](RTC.md) | Calendar, alarms, WakeUp and timestamp | `RTC` |
+| [EXTI](EXTI.md) | External GPIO interrupts | `EXTI` |
+| [ADC](ADC.md) | Analog-to-digital conversion | `ADC` |
+| [DAC](DAC.md) | Digital-to-analog conversion | `DAC` |
+| [BXCAN](BXCAN.md) | Classic CAN on bxCAN peripherals | `BXCAN` |
+| [FDCAN](FDCAN.md) | Classic CAN and CAN FD on FDCAN peripherals | `FDCAN` |
+| [USB](USB.md) | USB Device Full Speed | `USB` |
+| [USB_CDC](USB_CDC.md) | CDC ACM virtual serial port | `USB_CDC` |
+| [MODBUS](Modbus.md) | Modbus RTU Slave with RS-485 transport | `MODBUS` |
+| [Modbus RTU Master](Modbus.md#8-modbus-rtu-master) | Register requests and reply validation | Add the source to the application target with `MODBUS` enabled |
+| [WS2812B](Utilities.md) | LED data encoding for TIM PWM/DMA | `ws2812b.hpp`, used with `TIM` |
+| [CONTAINERS](Utilities.md) | Fixed-capacity containers | `CONTAINERS` |
+| [FILTERS](Filters.md) | Header-only sample filters | `FILTERS` |
+| [PID](Utilities.md) | Fixed-step PID controller | `PID` |
+| [CRC16](Modbus.md) | CRC-16/MODBUS | `CRC16` |
+| [CRC32](Utilities.md#4-crc32) | IEEE CRC32 | `CRC32` |
+| [DSP](Utilities.md) | CMSIS-DSP subset with fast math and controllers | `DSP` |
 
-`FDCAN` also supports STM32G4 devices with this controller. See [FDCAN.md](FDCAN.md).
+When upgrading an existing project, replace `"CRC"` with `"CRC32"` in the `drivers` array of `project.json`.
 
-`FILTERS` was checked separately: host algorithm tests and standalone header
-examples compiled for Cortex-M4/M7/M0+. CMake module selection and include
-directory propagation were also checked; this is not a full firmware build.
+The October 2026 review covered debug and release builds on selected F4/F7/G0 devices. `FILTERS` was checked separately with host algorithm tests and Cortex-M4/M7/M0+ header builds.
 
-Behaviour and limitations of each module are in its own document (e.g. [RTC.md](RTC.md), [ADC.md](ADC.md), [DAC.md](DAC.md), [DMA.md](DMA.md)).
+---
 
-The full library supports F4/F7/G0. The core modules, DMA, USART, SPI, EXTI and ADC also build on L0 and G4 with a supported Flash map. Some optional drivers are still limited to F4/F7/G0. See [GPIO.md](GPIO.md#10-hardware-implementation-and-family-support) and "Adding a new MCU".
+### Compile-time driver settings
+
+Set project-wide overrides in the `defines` array of `project.json`. With `stm32_cmake_base` they reach the drivers, application and bootloader through `stm32_platform`. Add the values without a `-D` prefix, then rebuild all images that use the drivers.
+
+```json
+"defines": ["UART_USE_ATOMIC=1", "IRQ_MAX_SHARED=5", "crc16_modbus_runtime"]
+```
+
+| Macro | Default | What it controls | Source |
+| --- | --- | --- | --- |
+| `UART_USE_ATOMIC` | `0` | USART control bits, including IRQ/DMA enables and RCC clock fields | [src/uart.hpp](src/uart.hpp) |
+| `SPI_USE_ATOMIC` | `0` | SPI control bits, including IRQ/DMA enables | [src/spi.hpp](src/spi.hpp) |
+| `DMA_USE_ATOMIC` | `0` | DMA stream/channel control bits, including enable, address increment and IRQ enables | [src/dma.hpp](src/dma.hpp) |
+| `TIM_USE_ATOMIC` | `0` | TIM control bits, including counter, channel and IRQ/DMA enables | [src/tim.hpp](src/tim.hpp) |
+| `ADC_USE_ATOMIC` | `0` | ADC configuration and control bits, including conversion start and IRQ enables | [src/adc.hpp](src/adc.hpp) |
+| `DAC_USE_ATOMIC` | `0` | DAC clock enable, channel enable and mode bits | [src/dac.hpp](src/dac.hpp) |
+| `I2C_USE_ATOMIC` | `0` | I2C control bits, including START/STOP and IRQ/DMA enables | [src/i2c.hpp](src/i2c.hpp) |
+| `EXTI_USE_ATOMIC` | `0` | EXTI routing, edge selection and interrupt masks | [src/exti.hpp](src/exti.hpp) |
+| `IRQ_MAX_SHARED` | `3` | Maximum registrations per IRQ vector, including peripheral and DMA handlers. Each extra slot adds one pointer per vector | [src/irq_registry_settings.hpp](src/irq_registry_settings.hpp) |
+| `IRQ_MAX_FUNCTION_HANDLERS` | `8` | Size of the plain-function adapter pool shared by all IRQ vectors | [src/irq_registry_settings.hpp](src/irq_registry_settings.hpp) |
+| `crc16_modbus_runtime` | Undefined, 512-byte table | Selects bitwise CRC-16/MODBUS. Applies to `CRC16`, including the CRC used by Modbus | [crc/crc16.c](crc/crc16.c) |
+| `crc32_ieee_runtime` | Undefined, 1024-byte table | Selects bitwise IEEE CRC32 for module `CRC32` | [crc/crc32.c](crc/crc32.c) |
+
+- **Atomic register updates.** `0` uses ordinary register updates. `1` selects ST's `ATOMIC_*` for individual updates made through the driver's macros. F4/F7/G4 use LDREX/STREX with retry. G0/L0 briefly mask interrupts and restore the previous PRIMASK. This covers one register operation at a time. Transfer state and buffer ownership still follow the driver API.
+- **CRC switches.** Defining either symbol selects the bitwise algorithm, even with `=0`. Remove the symbol to restore its lookup table. The choice changes the Flash cost and calculation time while preserving the CRC values. [Utilities.md](Utilities.md#4-crc32)
+- **IRQ capacity.** Keep both values consistent across all translation units. Exhausting either limit makes registration return `InitError`. [IRQ_Registry.md](IRQ_Registry.md#9-include-order-and-irq_max_shared)
+
+The platform also sets three symbols used by `System`. `DEBUG` enables `DebugTrap()` diagnostics in Debug builds. `STM32_USE_BOOTLOADER` is set from `bootloader` in `project.json` and enables preparation after the bootloader handover. `STM32_STARTUP_ENABLES_FPU` marks startup as responsible for enabling the FPU. [System.md](System.md)
 
 ---
 
@@ -151,7 +184,8 @@ and [TIM channel IRQs without pins](TIM.md#several-channel-interrupts-without-gp
 | [SPI.md](SPI.md) | `SPI`: master/slave, software/hardware NSS, DMA, `Process()` |
 | [I2C.md](I2C.md) | master, blocking/IRQ/DMA, callbacks, STOP handling, application recovery |
 | [TIM.md](TIM.md) | common TIM: PWM/capture, encoder, pulse measurement, ITR, pulse series, STEP/DIR |
-| [Modbus.md](Modbus.md) | RS-485 transport, CRC, frame formats, IDLE limits |
+| [ADC.md](ADC.md) | single and continuous conversion, DMA and triggers |
+| [Modbus.md](Modbus.md) | RTU Master requests and results, Slave parsing and replies, RS-485 and IDLE timing |
 | [RTC.md](RTC.md) | `RTC_cl`: calendar, WakeUp timer, alarms, timestamp, calibration |
 | [EXTI.md](EXTI.md) | external GPIO interrupts, inherited callback, shared-vector limits |
 | [BXCAN.md](BXCAN.md) | classic CAN, compile-time bit timing, receive filters, polling and IRQ |
@@ -460,13 +494,7 @@ if (IRQ_Registry::HasHandlers(TIM3_IRQn)) NVIC_EnableIRQ(TIM3_IRQn);
 
 ### Handler capacity per IRQ
 
-Settings live in `Drivers/src/irq_registry_settings.hpp` (shared by all source files). `IRQ_MAX_SHARED` defaults to **3**; for five handlers per vector:
-
-```cpp
-#define IRQ_MAX_SHARED 5
-```
-
-Each extra slot costs `IRQ_TABLE_SIZE × 4` bytes of RAM. The separate `IRQ_MAX_FUNCTION_HANDLERS` pool defaults to 8. Rebuild the library and images after a change; template updates are described in the detailed document.
+Each extra slot per vector adds `IRQ_TABLE_SIZE × 4` bytes of RAM across the table. The separate pool for plain-function adapters is shared across all vectors. See [settings and defaults](#compile-time-driver-settings) and [shared IRQ capacity](IRQ_Registry.md#8-capacity-and-memory).
 
 ---
 
@@ -999,7 +1027,7 @@ system.hpp
 
 - **Владение DMA.** USART/SPI/ADC/I2C и привязки каналов TIM получают выбор DMA в конструкторе и содержат свои `DMA_Sx` внутри. На F4/F7 — именованные маршруты с номером контроллера и потока в имени; на G0 — только физический канал, номер запроса подставляет периферия.
 - **Прерывания.** Обработчики периферии и DMA регистрируются раздельно; ни один не ждёт аппаратуру. SPI по-прежнему завершает асинхронный обмен через `Process()` в основном цикле.
-- **`*_USE_ATOMIC`.** `UART_USE_ATOMIC`, `SPI_USE_ATOMIC`, `ADC_USE_ATOMIC`, `TIM_USE_ATOMIC`, `I2C_USE_ATOMIC`, `DAC_USE_ATOMIC`, `DMA_USE_ATOMIC` и `EXTI_USE_ATOMIC` задаются в своих заголовках. По умолчанию **0** (обычное «прочитать-изменить-записать»); 1 — макросы ST `ATOMIC_*`. После изменения пересоберите драйверы и приложение. Атомарность отдельных операций не согласует целую передачу и владение буфером. Настройки CMake нет.
+- **`*_USE_ATOMIC`.** Атомарность обновления управляющих регистров задаётся при компиляции отдельно для каждого драйвера. [Настройки драйверов при компиляции](#настройки-драйверов-при-компиляции)
 - **Флаги DMA.** `GetIRQFlags()` возвращает HT/TC/ошибки одним чтением ISR; разбор — `FLAG_HT`, `FLAG_TC`, `FLAG_ERRORS` (FEIF в direct mode исключён).
 - **I2C (F4/F7/G0/G4/L0).** На L0 чтение ограничено 255 байтами. Fast-mode Plus доступен на поддерживающих его МК с I2C v2. DMA из конструктора, callback через наследование, однократная настройка и `DeInit()`; восстановление шины — код приложения. Тайминги считаются при компиляции: `SetUp<clocks, I2C::SPEED::FAST>()` получает ту же `ClockSystem::Config`, что и RCC; перед настройкой аппаратуры сверяется `System::APB1BusClock`. Поиск во время работы и массив на 2560 байт удалены. См. [I2C.md](I2C.md).
 
@@ -1007,8 +1035,7 @@ C++20-библиотека поверх CMSIS для семейств **STM32G0*
 
 System, GPIO и RCC также поддерживают **STM32L0/G4** с выбором аппаратной реализации при компиляции. На L0 и G4 доступны основная Flash с согласованной картой банков, DMA, USART, SPI, EXTI и ADC. Для ADC на L0/G4 доступны программный запуск, EXTI и триггеры TIM. См. [ADC.md](ADC.md) и [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств).
 
-- **Ядро** (собирается всегда): System, RCC, GPIO, Flash, IRQ_Registry.
-- **Опциональные модули:** UART, SPI, DMA, TIM, RTC, EXTI, ADC, DAC, I2C, USB, USB_CDC, MODBUS, CONTAINERS, FILTERS, PID, DSP, CRC, CRC16.
+Список ядра и дополнительных модулей с инструкциями по подключению приведён в разделе [«Доступные драйверы и модули»](#доступные-драйверы-и-модули).
 
 Библиотека — не самостоятельный CMake-проект: её клонирует и подключает платформа [stm32_cmake_base](https://github.com/vsm-stm/stm32_cmake_base) (см. «Подключение и сборка»).
 
@@ -1066,40 +1093,74 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 
 **Заголовки.** Ядро: `<system.hpp>`, `<rcc.hpp>`, `<gpio.hpp>`, `<flash.hpp>`, `<irq_registry.hpp>`. Опциональные: `<uart.hpp>`, `<spi.hpp>`, `<tim.hpp>`, … (пример — закомментированный блок в `inc/main.hpp` платформы).
 
-### Модули и статус проверки
+### Доступные драйверы и модули
 
-Статус по итогам проверки в октябре 2026: модули драйверов **компилируются** (debug и release, тестовые МК F4/F7/G0, включены все модули драйверов) без предупреждений. Компиляция не подтверждает работу на реальном железе.
+При подключении библиотеки CMake всегда собирает ядро. Имена дополнительных модулей указываются в массиве `drivers`. CMake подключает их зависимости автоматически. Наличие периферии зависит от выбранного МК. Поддерживаемые семейства и параметры описаны в документации каждого драйвера.
 
-| Модуль | Файлы | F4 | F7 | G0 |
-| --- | --- | --- | --- | --- |
-| Ядро: System, RCC, GPIO, Flash, IRQ_Registry | `src/system.*`, `rcc.*`, `gpio.*`, `flash.*`, `irq_registry.*` | собирается | собирается | собирается |
-| UART, SPI | `src/uart.*`, `spi.*` | собирается | собирается | собирается |
-| TIM | `src/tim.*` | собирается | собирается | собирается |
-| DMA | `src/dma.*` | собирается | собирается | собирается |
-| RTC | `src/rtc.*` | собирается | собирается | собирается |
-| EXTI | `src/exti.*` | собирается | собирается | собирается |
-| BXCAN | `src/bxcan.*`, `src/bxcan_defs.hpp` | МК с bxCAN | МК с bxCAN | — |
-| FDCAN | `src/fdcan.*`, `src/fdcan_defs.hpp` | — | — | G0B1/G0C1 |
-| ADC | `src/adc.*` | собирается | собирается | собирается |
-| DAC | `src/dac.*` | собирается | собирается | собирается |
-| I2C | `src/i2c.*` | собирается | собирается | собирается |
-| MODBUS | `Interfaces/` | собирается | собирается | собирается |
-| CONTAINERS | `Containers/` (заголовки) | подключаются | — | — |
-| FILTERS | `Filters/` (заголовки) | проверка заголовков | проверка заголовков | проверка заголовков |
-| PID | `math/PID.*` | ок | не проверялось | не проверялось |
-| DSP | подмножество CMSIS-DSP v1.16.2 | ок | не проверялось | не проверялось |
-| CRC16 | `crc/crc16.*` (CRC-16/MODBUS, по умолчанию таблица 512 байт, с `crc16_modbus_runtime` побитовый расчёт) | ок | ок | ок |
-| CRC | `crc/crc32.*` (IEEE CRC32, по умолчанию таблица 1024 байта, с `crc32_ieee_runtime` побитовый расчёт) | ок | ок | ок |
+| Драйвер или модуль | Назначение | Подключение в `project.json` |
+| --- | --- | --- |
+| [System](System.md#русский) | Инициализация системы, время, кеш и диагностика | Ядро |
+| [RCC / ClockSystem](RCC.md#русский) | Системное тактирование и делители шин | Ядро |
+| [GPIO](GPIO.md#русский) | Выводы и группы выводов | Ядро |
+| [Flash](Flash.md#русский) | Внутренняя Flash и хранение записей | Ядро |
+| [IRQ_Registry](IRQ_Registry.md#русский) | Диспетчер общих прерываний | Ядро |
+| [DMA](DMA.md) | Прямой доступ к памяти | `DMA` |
+| [UART](UART.md) | USART, UART и LPUART | `UART` |
+| [SPI](SPI.md) | Ведущий и ведомый SPI | `SPI` |
+| [I2C](I2C.md) | Ведущий I2C | `I2C` |
+| [TIM](TIM.md) | Таймеры, ШИМ, захват и генерация импульсов | `TIM` |
+| [RTC](RTC.md) | Календарь, будильники, WakeUp и метки времени | `RTC` |
+| [EXTI](EXTI.md) | Внешние прерывания GPIO | `EXTI` |
+| [ADC](ADC.md) | Аналого-цифровое преобразование | `ADC` |
+| [DAC](DAC.md) | Цифро-аналоговое преобразование | `DAC` |
+| [BXCAN](BXCAN.md) | Классический CAN на контроллерах bxCAN | `BXCAN` |
+| [FDCAN](FDCAN.md) | Классический CAN и CAN FD на контроллерах FDCAN | `FDCAN` |
+| [USB](USB.md) | Устройство USB Full Speed | `USB` |
+| [USB_CDC](USB_CDC.md) | Виртуальный последовательный порт CDC ACM | `USB_CDC` |
+| [MODBUS](Modbus.md#русский) | Ведомый Modbus RTU с транспортом RS-485 | `MODBUS` |
+| [Modbus RTU Master](Modbus.md#8-ведущий-modbus-rtu) | Запросы к регистрам и проверка ответов | Исходник добавляется в цель приложения, требуется `MODBUS` |
+| [WS2812B](Utilities.md#русский) | Кодирование данных светодиодов для TIM PWM/DMA | Заголовок `ws2812b.hpp`, используется с `TIM` |
+| [CONTAINERS](Utilities.md#русский) | Контейнеры фиксированной ёмкости | `CONTAINERS` |
+| [FILTERS](Filters.md#русский) | Фильтры отсчётов в заголовках | `FILTERS` |
+| [PID](Utilities.md#русский) | ПИД-регулятор с фиксированным шагом | `PID` |
+| [CRC16](Modbus.md#русский) | CRC-16/MODBUS | `CRC16` |
+| [CRC32](Utilities.md#4-контрольная-сумма-crc32) | IEEE CRC32 | `CRC32` |
+| [DSP](Utilities.md#русский) | Подмножество CMSIS-DSP с быстрыми вычислениями и регуляторами | `DSP` |
 
-`FDCAN` также поддерживает STM32G4 с этим контроллером. См. [FDCAN.md](FDCAN.md).
+При обновлении существующего проекта замените `"CRC"` на `"CRC32"` в массиве `drivers` файла `project.json`.
 
-`FILTERS` проверен отдельно: тесты алгоритмов на ПК и компиляция отдельных
-примеров заголовков для Cortex-M4/M7/M0+. Проверены выбор модуля CMake и передача
-пути заголовков; полная сборка прошивки в эту проверку не входила.
+В октябре 2026 проверялась сборка debug и release на отдельных МК F4/F7/G0. Для `FILTERS` отдельно выполнены тесты алгоритмов на ПК и сборка примеров заголовков для Cortex-M4/M7/M0+.
 
-Поведение и ограничения каждого модуля описаны в его документе (например, [RTC.md](RTC.md), [ADC.md](ADC.md), [DAC.md](DAC.md), [DMA.md](DMA.md)).
+---
 
-Полная библиотека поддерживает F4/F7/G0. Базовые модули, DMA, USART, SPI, EXTI и ADC также собираются на L0 и G4 с поддерживаемой картой Flash. Часть дополнительных драйверов пока ограничена F4/F7/G0. См. [GPIO.md](GPIO.md#10-аппаратная-реализация-и-поддержка-семейств) и «Добавление нового МК».
+### Настройки драйверов при компиляции
+
+Задавайте общие для проекта параметры в массиве `defines` файла `project.json`. В `stm32_cmake_base` они передаются драйверам, приложению и загрузчику через `stm32_platform`. Указывайте значения без префикса `-D` и после изменения пересобирайте все прошивки, которые используют драйверы.
+
+```json
+"defines": ["UART_USE_ATOMIC=1", "IRQ_MAX_SHARED=5", "crc16_modbus_runtime"]
+```
+
+| Макрос | По умолчанию | На что влияет | Где задан |
+| --- | --- | --- | --- |
+| `UART_USE_ATOMIC` | `0` | Управляющие биты USART, включая разрешение IRQ/DMA и поля тактирования в RCC | [src/uart.hpp](src/uart.hpp) |
+| `SPI_USE_ATOMIC` | `0` | Управляющие биты SPI, включая разрешение IRQ/DMA | [src/spi.hpp](src/spi.hpp) |
+| `DMA_USE_ATOMIC` | `0` | Управляющие биты потока или канала DMA, включая включение, инкремент адресов и разрешение IRQ | [src/dma.hpp](src/dma.hpp) |
+| `TIM_USE_ATOMIC` | `0` | Управляющие биты TIM, включая включение счётчика, каналов и запросов IRQ/DMA | [src/tim.hpp](src/tim.hpp) |
+| `ADC_USE_ATOMIC` | `0` | Биты конфигурации и управления ADC, включая запуск преобразования и разрешение IRQ | [src/adc.hpp](src/adc.hpp) |
+| `DAC_USE_ATOMIC` | `0` | Включение тактирования, разрешение каналов и биты режима DAC | [src/dac.hpp](src/dac.hpp) |
+| `I2C_USE_ATOMIC` | `0` | Управляющие биты I2C, включая START/STOP и разрешение IRQ/DMA | [src/i2c.hpp](src/i2c.hpp) |
+| `EXTI_USE_ATOMIC` | `0` | Выбор источника EXTI, фронты и маски прерываний | [src/exti.hpp](src/exti.hpp) |
+| `IRQ_MAX_SHARED` | `3` | Максимум регистраций на одном векторе, включая обработчики периферии и DMA. Каждый дополнительный слот добавляет по указателю на вектор | [src/irq_registry_settings.hpp](src/irq_registry_settings.hpp) |
+| `IRQ_MAX_FUNCTION_HANDLERS` | `8` | Размер общего для всех векторов пула адаптеров обычных функций | [src/irq_registry_settings.hpp](src/irq_registry_settings.hpp) |
+| `crc16_modbus_runtime` | Не задан, таблица 512 Б | Включает побитовый CRC-16/MODBUS. Действует на модуль `CRC16` и CRC, которую использует Modbus | [crc/crc16.c](crc/crc16.c) |
+| `crc32_ieee_runtime` | Не задан, таблица 1024 Б | Включает побитовый IEEE CRC32 для модуля `CRC32` | [crc/crc32.c](crc/crc32.c) |
+
+- **Атомарные операции с регистрами.** `0` оставляет обычное обновление регистра. `1` выбирает `ATOMIC_*` от ST для отдельных операций, выполняемых через макросы драйвера. На F4/F7/G4 используются LDREX/STREX с повтором. На G0/L0 прерывания кратко маскируются, затем восстанавливается прежний PRIMASK. Настройка действует на одну операцию с регистром. Правила работы с состоянием передачи и буферами задаёт API драйвера.
+- **Переключатели CRC.** Само определение макроса включает побитовый алгоритм, в том числе с `=0`. Для возврата к таблице уберите макрос. Выбор влияет на расход Flash и время расчёта. Значение CRC совпадает для обоих вариантов. [Utilities.md](Utilities.md#4-контрольная-сумма-crc32)
+- **Вместимость IRQ Registry.** Задавайте оба лимита одинаково для всех единиц трансляции. При исчерпании любого лимита регистрация возвращает `InitError`. [IRQ_Registry.md](IRQ_Registry.md#9-порядок-include-и-irq_max_shared)
+
+Ещё три символа для `System` задаёт платформа. `DEBUG` включает диагностику `DebugTrap()` в Debug. `STM32_USE_BOOTLOADER` выставляется по параметру `bootloader` в `project.json` и включает подготовку после перехода из загрузчика. `STM32_STARTUP_ENABLES_FPU` указывает, что FPU включает startup. [System.md](System.md#русский)
 
 ---
 
@@ -1125,7 +1186,8 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | [SPI.md](SPI.md) | `SPI`: master/slave, программный/аппаратный NSS, DMA, `Process()` |
 | [I2C.md](I2C.md) | master, блокирующий/IRQ/DMA, callback, обработка STOP, восстановление шины приложением |
 | [TIM.md](TIM.md) | общий TIM: PWM/захват, энкодер, измерение импульса, ITR, серии импульсов, STEP/DIR |
-| [Modbus.md](Modbus.md) | транспорт RS-485, CRC, форматы кадра, ограничения IDLE |
+| [ADC.md](ADC.md) | одиночное и непрерывное преобразование, DMA и триггеры |
+| [Modbus.md](Modbus.md#русский) | запросы и результаты Master, разбор запросов и ответы Slave, RS-485 и границы по IDLE |
 | [RTC.md](RTC.md) | `RTC_cl`: календарь, таймер пробуждения, будильники, timestamp, калибровка |
 | [EXTI.md](EXTI.md) | внешние прерывания GPIO, callback через наследование, ограничения общих векторов |
 | [BXCAN.md](BXCAN.md) | классический CAN, расчёт таймингов при сборке, фильтры, опрос и IRQ |
@@ -1434,13 +1496,7 @@ if (IRQ_Registry::HasHandlers(TIM3_IRQn)) NVIC_EnableIRQ(TIM3_IRQn);
 
 ### Число обработчиков на один IRQ
 
-Настройки — в `Drivers/src/irq_registry_settings.hpp` (общем для всех исходников). `IRQ_MAX_SHARED` по умолчанию **3**; для пяти обработчиков на вектор:
-
-```cpp
-#define IRQ_MAX_SHARED 5
-```
-
-Каждый дополнительный слот стоит `IRQ_TABLE_SIZE × 4` байт RAM. Отдельный пул `IRQ_MAX_FUNCTION_HANDLERS` по умолчанию равен 8. После изменения пересоберите библиотеку и прошивки; обновление сохранённых шаблонов описано в подробном документе.
+Увеличение лимита на один обработчик на вектор добавляет `IRQ_TABLE_SIZE × 4` байт ОЗУ для всей таблицы. Для обычных функций используется общий пул адаптеров. См. [параметры и значения по умолчанию](#настройки-драйверов-при-компиляции) и [описание лимитов](IRQ_Registry.md#8-вместимость-и-память).
 
 ---
 
