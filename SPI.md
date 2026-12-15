@@ -115,6 +115,8 @@ Check for `InitOK` before starting. Invalid settings, hardware NSS without its p
 | Master, hardware NSS | hardware: SSM cleared, SSOE set; NSS follows SPI enable |
 | Slave | hardware NSS required (SSM/SSOE cleared); the application configures EXTI on that pin to detect packet end |
 
+For hardware NSS, choose a pin from `SPI::_N::SS` for the selected MCU and check that it is bonded in the package. `SPI::_2::SS::PB4` selects SPI2_NSS on AF7 on STM32F446 and the supported STM32F7 models. [STM32F446 alternate functions](https://www.st.com/resource/en/datasheet/stm32f446zc.pdf#page=58)
+
 **CS selected per operation.** Every 8/16-bit transfer overload accepts a final
 `PIN* ss = nullptr`. For blocking methods it follows `timeout`; for `Send_DMA`
 it follows `minc`; for IRQ and the other DMA methods it follows `len`.
@@ -981,6 +983,8 @@ SysStatus result = bus.Send_Receive(tx, rx, 2); // Два кадра, не дв�
 | Master, программный NSS, CS не передан ни в вызов, ни в конструктор | приложение (все CS-выводы) |
 | Master, аппаратный NSS | аппаратура: SSM сброшен, SSOE установлен; NSS следует за включением SPI |
 | Slave | нужен аппаратный NSS (SSM/SSOE сброшены); приложение настраивает EXTI на этом выводе для определения конца пакета |
+
+Для аппаратного NSS выбирайте вывод из `SPI::_N::SS` для своего МК и сверяйте распиновку корпуса. `SPI::_2::SS::PB4` задаёт SPI2_NSS с AF7 на STM32F446 и поддерживаемых STM32F7. [Таблица альтернативных функций STM32F446](https://www.st.com/resource/en/datasheet/stm32f446zc.pdf#page=58)
 
 Программный NSS в режиме slave не поддерживается.
 

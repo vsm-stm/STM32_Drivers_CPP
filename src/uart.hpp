@@ -1086,6 +1086,12 @@ inline const USART::Instance& USART::FindInstance(USART_TypeDef* usart)
 #elif defined(UART8_BASE)
     case UART8_BASE: return _8::instance;
 #endif
+#ifdef UART9_BASE
+    case UART9_BASE: return _9::instance;
+#endif
+#ifdef UART10_BASE
+    case UART10_BASE: return _10::instance;
+#endif
     default: System::DebugTrap("USART: unknown legacy instance");
     }
 }

@@ -96,6 +96,7 @@ struct _3 {
 #if defined(GPIOE_BASE)
 		static constexpr PIN PE15 = { GPIOE_BASE, 15,  7, USART3_BASE };
 #endif
+		static constexpr PIN PB8  = { GPIOB_BASE,  8,  7, USART3_BASE };
 	};
 };
 #endif

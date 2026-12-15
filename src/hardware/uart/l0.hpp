@@ -74,6 +74,9 @@ struct _2 {
 #if defined(UART_L0_PINS_071) && defined(GPIOD_BASE)
 		static constexpr PIN PD6 = { GPIOD_BASE,  6,  0, USART2_BASE };
 #endif
+#if defined(STM32L010x4) || defined(STM32L011xx) || defined(STM32L021xx)
+		static constexpr PIN PA0  = { GPIOA_BASE,  0,  0, USART2_BASE };
+#endif
 	};
 };
 #endif
@@ -215,6 +218,9 @@ struct _LP1 {
 #endif
 #if defined(UART_L0_PINS_071) && defined(GPIOD_BASE)
 		static constexpr PIN PD9 = { GPIOD_BASE,  9,  0, LPUART1_BASE };
+#endif
+#if defined(STM32L010x4) || defined(STM32L011xx) || defined(STM32L021xx)
+		static constexpr PIN PA0  = { GPIOA_BASE,  0,  6, LPUART1_BASE };
 #endif
 	};
 };

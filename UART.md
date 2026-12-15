@@ -78,12 +78,12 @@ The selected `Instance` binds its BRR calculation. With section garbage collecti
 
 | Family | Instances in the tables |
 | --- | --- |
-| F4/F7 | UART/USART 1…8, where present |
+| F4/F7 | UART/USART 1…8, where present, and UART9/10 on STM32F413/F423 |
 | G0 | USART1…6 and LPUART1/2, where present |
-| G4 | USART1…3, UART4/5 and LPUART1, where present |
+| G4 | USART1…3, UART4/5 and LPUART1, where present. STM32G414 CMSIS exposes USART1/2 without USART3 |
 | L0 | USART1/2/4/5 and LPUART1, where present |
 
-LPUART instances are named `USART::_LP1` and `USART::_LP2` where present. A GPIO port existing in CMSIS does not mean the pin is bonded in your package.
+LPUART instances are named `USART::_LP1` and `USART::_LP2` where present. Check the package pinout before selecting TX and RX. On STM32F413/F423, UART9 and UART10 use `USART::_9` and `USART::_10`. Their listed DMA routes share DMA2 streams 0 and 7. [STM32F413/F423 reference manual, DMA2 request mapping](https://www.st.com/resource/en/reference_manual/rm0430-stm32f413423-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=219)
 
 **Interrupt ownership:**
 
@@ -743,12 +743,12 @@ BRR = (kernel_clock + baud/2) / baud,   16 ≤ BRR ≤ 65535,   baud ≤ kernel_
 
 | Семейство | Экземпляры в таблицах |
 | --- | --- |
-| F4/F7 | UART/USART 1…8, при наличии |
+| F4/F7 | UART/USART 1…8, при наличии, а также UART9/10 на STM32F413/F423 |
 | G0 | USART1…6 и LPUART1/2, при наличии |
-| G4 | USART1…3, UART4/5 и LPUART1, при наличии |
+| G4 | USART1…3, UART4/5 и LPUART1, при наличии. У STM32G414 заголовок CMSIS объявляет USART1/2, USART3 отсутствует |
 | L0 | USART1/2/4/5 и LPUART1, при наличии |
 
-Для LPUART используются имена `USART::_LP1` и `USART::_LP2` при наличии. Наличие порта GPIO в CMSIS не означает, что вывод есть в вашем корпусе.
+Для LPUART используются имена `USART::_LP1` и `USART::_LP2` при наличии. Перед выбором TX и RX проверьте распиновку корпуса. На STM32F413/F423 для UART9 и UART10 используются `USART::_9` и `USART::_10`. Для обоих в таблице DMA указаны потоки DMA2 Stream0 и Stream7. [Справочник STM32F413/F423, таблица запросов DMA2](https://www.st.com/resource/en/reference_manual/rm0430-stm32f413423-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=219)
 
 **Владение прерываниями:**
 

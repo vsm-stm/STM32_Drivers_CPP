@@ -13,18 +13,51 @@ struct _1 {
 	struct SCK {
 		static constexpr PIN PA5 = { GPIOA_BASE,  5, 0, SPI1_BASE };
 		static constexpr PIN PB3 = { GPIOB_BASE,  3, 0, SPI1_BASE };
+		static constexpr PIN PA1  = { GPIOA_BASE,  1,  0, SPI1_BASE };
+#if defined(STM32G070xx) || defined(STM32G071xx) || defined(STM32G081xx) || defined(STM32G0B0xx) || \
+	defined(STM32G0B1xx) || defined(STM32G0C1xx)
+		static constexpr PIN PD8  = { GPIOD_BASE,  8,  1, SPI1_BASE };
+#endif
+#ifdef GPIOE_BASE
+		static constexpr PIN PE13 = { GPIOE_BASE, 13,  0, SPI1_BASE };
+#endif
 	};
 	struct MOSI {
 		static constexpr PIN PA7 = { GPIOA_BASE,  7, 0, SPI1_BASE };
 		static constexpr PIN PB5 = { GPIOB_BASE,  5, 0, SPI1_BASE };
+		static constexpr PIN PA12 = { GPIOA_BASE, 12,  0, SPI1_BASE };
+		static constexpr PIN PA2  = { GPIOA_BASE,  2,  0, SPI1_BASE };
+#if defined(STM32G070xx) || defined(STM32G071xx) || defined(STM32G081xx) || defined(STM32G0B0xx) || \
+	defined(STM32G0B1xx) || defined(STM32G0C1xx)
+		static constexpr PIN PD6  = { GPIOD_BASE,  6,  1, SPI1_BASE };
+#endif
+#ifdef GPIOE_BASE
+		static constexpr PIN PE15 = { GPIOE_BASE, 15,  0, SPI1_BASE };
+#endif
 	};
 	struct MISO {
 		static constexpr PIN PA6 = { GPIOA_BASE,  6, 0, SPI1_BASE };
 		static constexpr PIN PB4 = { GPIOB_BASE,  4, 0, SPI1_BASE };
+		static constexpr PIN PA11 = { GPIOA_BASE, 11,  0, SPI1_BASE };
+#if defined(STM32G070xx) || defined(STM32G071xx) || defined(STM32G081xx) || defined(STM32G0B0xx) || \
+	defined(STM32G0B1xx) || defined(STM32G0C1xx)
+		static constexpr PIN PD5  = { GPIOD_BASE,  5,  1, SPI1_BASE };
+#endif
+#ifdef GPIOE_BASE
+		static constexpr PIN PE14 = { GPIOE_BASE, 14,  0, SPI1_BASE };
+#endif
 	};
 	struct SS {
 		static constexpr PIN PA4  = { GPIOA_BASE,  4,  0, SPI1_BASE };
 		static constexpr PIN PA15 = { GPIOA_BASE, 15,  0, SPI1_BASE };
+		static constexpr PIN PB0  = { GPIOB_BASE,  0,  0, SPI1_BASE };
+#if defined(STM32G070xx) || defined(STM32G071xx) || defined(STM32G081xx) || defined(STM32G0B0xx) || \
+	defined(STM32G0B1xx) || defined(STM32G0C1xx)
+		static constexpr PIN PD9  = { GPIOD_BASE,  9,  1, SPI1_BASE };
+#endif
+#ifdef GPIOE_BASE
+		static constexpr PIN PE12 = { GPIOE_BASE, 12,  0, SPI1_BASE };
+#endif
 	};
 };
 #endif
@@ -48,19 +81,38 @@ struct _2 {
 		static constexpr PIN PB8  = { GPIOB_BASE,  8, 1, SPI2_BASE };
 		static constexpr PIN PB10 = { GPIOB_BASE, 10, 5, SPI2_BASE };
 		static constexpr PIN PB13 = { GPIOB_BASE, 13, 0, SPI2_BASE };
+		static constexpr PIN PA0  = { GPIOA_BASE,  0,  0, SPI2_BASE };
+		static constexpr PIN PD1  = { GPIOD_BASE,  1,  1, SPI2_BASE };
 	};
 	struct MOSI {
 		static constexpr PIN PB7  = { GPIOB_BASE,  7, 1, SPI2_BASE };
 		static constexpr PIN PB11 = { GPIOB_BASE, 11, 0, SPI2_BASE };
 		static constexpr PIN PB15 = { GPIOB_BASE, 15, 0, SPI2_BASE };
+		static constexpr PIN PA10 = { GPIOA_BASE, 10,  0, SPI2_BASE };
+		static constexpr PIN PA4  = { GPIOA_BASE,  4,  1, SPI2_BASE };
+#if defined(STM32G070xx) || defined(STM32G071xx) || defined(STM32G081xx) || defined(STM32G0B0xx) || \
+	defined(STM32G0B1xx) || defined(STM32G0C1xx)
+		static constexpr PIN PC3  = { GPIOC_BASE,  3,  1, SPI2_BASE };
+		static constexpr PIN PD4  = { GPIOD_BASE,  4,  1, SPI2_BASE };
+#endif
 	};
 	struct MISO {
 		static constexpr PIN PB6  = { GPIOB_BASE,  6, 4, SPI2_BASE };
 		static constexpr PIN PB14 = { GPIOB_BASE, 14, 0, SPI2_BASE };
+		static constexpr PIN PA3  = { GPIOA_BASE,  3,  0, SPI2_BASE };
+		static constexpr PIN PA9  = { GPIOA_BASE,  9,  4, SPI2_BASE };
+		static constexpr PIN PB2  = { GPIOB_BASE,  2,  1, SPI2_BASE };
+		static constexpr PIN PD3  = { GPIOD_BASE,  3,  1, SPI2_BASE };
+#if defined(STM32G070xx) || defined(STM32G071xx) || defined(STM32G081xx) || defined(STM32G0B0xx) || \
+	defined(STM32G0B1xx) || defined(STM32G0C1xx)
+		static constexpr PIN PC2  = { GPIOC_BASE,  2,  1, SPI2_BASE };
+#endif
 	};
 	struct SS {
 		static constexpr PIN PB9  = { GPIOB_BASE,  9, 5, SPI2_BASE };
 		static constexpr PIN PB12 = { GPIOB_BASE, 12, 0, SPI2_BASE };
+		static constexpr PIN PA8  = { GPIOA_BASE,  8,  1, SPI2_BASE };
+		static constexpr PIN PD0  = { GPIOD_BASE,  0,  1, SPI2_BASE };
 	};
 };
 #endif
