@@ -9,13 +9,21 @@
  */
 #include "spi.hpp"
 
-// DMA-only immutable dummy and discard storage.
-static const uint16_t spi_dummy_word = 0xFFFFU;
+// Sink for the unused receive direction of a full-duplex DMA send.
 static uint16_t spi_discard_word;
 
 // DR requires halfword accesses for 16-bit frames. CMSIS declares DR as uint32_t;
 // may_alias permits the required narrower MMIO access under GCC strict aliasing.
 using SpiHalfwordRegister = uint16_t __attribute__((__may_alias__));
+
+static bool WireIdle(uint32_t sr)
+{
+#if defined(SPI_CR1_DFF)
+	return (sr & (SPI_SR_TXE | SPI_SR_BSY)) == SPI_SR_TXE;
+#else
+	return !(sr & (SPI_SR_FTLVL | SPI_SR_BSY));
+#endif
+}
 
 uint16_t SPI::ReadFrame() const
 {
@@ -65,6 +73,7 @@ SysInitStatus SPI::ApplySettings(uint32_t cr1, uint32_t cr2, bool half_word)
 		if (enabled) NVIC_EnableIRQ(_instance.irq);
 		return SysInitStatus::InitError;
 	}
+	_active_ss = software_nss && has_ss ? &_ss : nullptr;
 	_status = SysStatus::OK;
 	NVIC_EnableIRQ(_instance.irq);
 	return SysInitStatus::InitOK;
@@ -77,11 +86,12 @@ SysStatus SPI::StartIRQ(const void* tx, void* rx, uint32_t len, PIN* ss)
 	const SysStatus status = _status;
 	if (status != SysStatus::OK) return status;
 	PrepareTransfer(tx, rx, len, Mode::Irq, ss);
-	uint32_t sources = SPI_CR2_ERRIE;
-	if (_rx_remaining) sources |= SPI_CR2_RXNEIE;
-	if (_tx_remaining) sources |= SPI_CR2_TXEIE;
+	// IRQ receive clocks in data by writing zero frames.
+	uint32_t sources = SPI_CR2_ERRIE | SPI_CR2_TXEIE;
+	if (_direction != Direction::TX) sources |= SPI_CR2_RXNEIE;
 	SPI_SET_BIT(SPIx->CR2, sources);
-	EnableTransfer();
+	if (_active_ss) _active_ss->SetLevel(false);
+	SPI_SET_BIT(SPIx->CR1, SPI_CR1_SPE);
 	return SysStatus::OK;
 }
 
@@ -89,17 +99,11 @@ SysStatus SPI::StartDMA(const void* tx, void* rx, uint32_t len, FunctionalState 
 {
 	const SysStatus status = _status;
 	if (status != SysStatus::OK) return status;
-	const bool tx_dma = _dma_tx.HasSelection();
 	const bool rx_dma = _dma_rx.HasSelection();
-	if ((tx && !tx_dma) || (rx && !rx_dma)) return SysStatus::Error;
+	if ((tx && !_dma_tx.HasSelection()) || (rx && !rx_dma)) return SysStatus::Error;
 
 	PrepareTransfer(tx, rx, len, Mode::Dma, ss);
-	if (tx_dma)
-		_dma_tx.PrepareTransfer(reinterpret_cast<uint32_t>(tx ? tx : &spi_dummy_word),
-			len, tx ? minc : DISABLE, DMA_TRANSFER_IRQ_MASK);
-	if (rx_dma)
-		_dma_rx.PrepareTransfer(reinterpret_cast<uint32_t>(rx ? rx : &spi_discard_word),
-			len, rx ? ENABLE : DISABLE, DMA_TRANSFER_IRQ_MASK);
+	if (!tx) SPI_SET_BIT(SPIx->CR1, SPI_CR1_RXONLY);
 
 #if defined(STM32F7)
 	if (_cache_policy == System::CachePolicy::Cacheable) {
@@ -107,47 +111,145 @@ SysStatus SPI::StartDMA(const void* tx, void* rx, uint32_t len, FunctionalState 
 		if (tx) System::CacheClean(tx, minc == ENABLE ? len * frame_bytes : frame_bytes);
 		if (rx) System::CacheCleanInvalidate(rx, len * frame_bytes);
 	}
-	// Flash dummy and CPU-unread discard storage need no cache handover.
+	// CPU-unread discard storage needs no cache handover.
 #endif
-	uint32_t sources = SPI_CR2_ERRIE;
-	if (rx_dma) sources |= SPI_CR2_RXDMAEN;
-	else if (_rx_remaining) sources |= SPI_CR2_RXNEIE;
-	if (tx_dma) sources |= SPI_CR2_TXDMAEN;
-	else if (_tx_remaining) sources |= SPI_CR2_TXEIE;
-	_dma_pending = sources & DMA_MASK;
-	// Both DMA engines are prepared before SPI requests can produce any traffic.
-	// RX is enabled first; missing directions retain the agreed SPI IRQ fallback.
-	if (rx_dma) _dma_rx.Stream_EN(ENABLE);
-	if (tx_dma) _dma_tx.Stream_EN(ENABLE);
-	SPI_SET_BIT(SPIx->CR2, sources);
-	EnableTransfer();
+	// Publish both directions before arming RX, then TX.
+	uint32_t sources = (rx_dma ? SPI_CR2_RXDMAEN : 0U) | (tx ? SPI_CR2_TXDMAEN : 0U);
+	_dma_pending = static_cast<uint8_t>(sources);
+	if (rx_dma) {
+		_dma_rx.PrepareTransfer(reinterpret_cast<uint32_t>(rx ? rx : &spi_discard_word),
+			len, rx ? ENABLE : DISABLE, DMA_TRANSFER_IRQ_MASK);
+		_dma_rx.Stream_EN(ENABLE);
+	} else if (_direction == Direction::TXRX) {
+		sources |= SPI_CR2_RXNEIE; // Send_DMA without RX DMA still drains DR.
+	}
+	if (tx) {
+		_dma_tx.PrepareTransfer(reinterpret_cast<uint32_t>(tx), len, minc, DMA_TRANSFER_IRQ_MASK);
+		_dma_tx.Stream_EN(ENABLE);
+	}
+	SPI_SET_BIT(SPIx->CR2, sources | SPI_CR2_ERRIE);
+	if (_active_ss) _active_ss->SetLevel(false);
+	SPI_SET_BIT(SPIx->CR1, SPI_CR1_SPE);
 	return SysStatus::OK;
 }
 
-SysStatus SPI::StartPolling(const void* tx, void* rx, uint32_t len, uint32_t timeout, PIN* ss)
+SysStatus SPI::StartPolling(const void* out, void* in, uint32_t len, uint32_t timeout, PIN* ss)
 {
-	const SysStatus status = _status;
-	if (status != SysStatus::OK) return status;
-	PrepareTransfer(tx, rx, len, Mode::Polling, ss);
-	EnableTransfer();
-	const uint32_t tick = System::GetTick();
-	while (_status == SysStatus::Busy) {
-		if (!_nss_ended && !_errors) {
-			uint32_t remaining = FifoFrames();
-			uint32_t sr = SPIx->SR;
-			const uint32_t errors = ReadErrors(sr, remaining);
-			if (errors) Finish(SysStatus::Error, errors);
-			else {
-				if (_direction != Direction::TX) DrainRx(sr, remaining);
-				if ((_direction != Direction::RX || Master_slave == Master_sel::Master)
-					&& (sr & SPI_SR_TXE)) OnTxEmpty();
+	SysStatus result = _status;
+	if (result != SysStatus::OK) return result;
+	if (!ss) ss = &_ss;
+	if (nss_ctrl != NSS_ctrl::Software || !ss->IsValid()) ss = nullptr;
+
+	// A missing buffer stays on its single local frame.
+	const uint16_t zero = 0;
+	uint16_t discard;
+	const unsigned tx_step = out != nullptr;
+	const unsigned rx_step = in != nullptr;
+	if (!out) out = &zero;
+	if (!in) in = &discard;
+
+	_mode = Mode::Polling;
+	_nss_ended = false;
+	_truncated = false;
+	_status = SysStatus::Busy;
+	const uint32_t start = System::GetTick();
+	if (ss) ss->SetLevel(false);
+	SPI_SET_BIT(SPIx->CR1, SPI_CR1_SPE);
+
+	const bool master = Master_slave == Master_sel::Master;
+	uint32_t sr = 0;
+	const auto transfer = [&]<typename T>(volatile T* dr) -> SysStatus {
+		auto* tx = static_cast<const T*>(out);
+		auto* rx = static_cast<T*>(in);
+
+		if (master) {
+			uint32_t left = len;
+			if (_direction == Direction::TX) {
+				// BIDIMODE has no receiver.
+				while (left) {
+					sr = SPIx->SR;
+					if (System::GetTick() - start >= timeout) return SysStatus::Timeout;
+					if (!(sr & SPI_SR_TXE)) continue;
+					*dr = *tx++;
+					--left;
+				}
+				return SysStatus::OK;
+			}
+
+			while (left) {
+				sr = SPIx->SR;
+				if (System::GetTick() - start >= timeout) return SysStatus::Timeout;
+				if (!(sr & SPI_SR_TXE)) continue;
+				*dr = *tx;
+				tx += tx_step;
+
+				while (!((sr = SPIx->SR) & SPI_SR_RXNE))
+					if (System::GetTick() - start >= timeout) return SysStatus::Timeout;
+				*rx = *dr;
+				rx += rx_step;
+				--left;
+			}
+			return SysStatus::OK;
+		}
+
+		// Slave packets end on NSS. Keep the first len frames and drain the rest.
+		uint32_t sent = 0, received = 0;
+		for (;;) {
+			const bool ended = _nss_ended;
+			sr = SPIx->SR;
+			if ((sr & SPI_SR_MODF) || ((sr & SPI_SR_OVR) && received < len)) {
+				_errors = sr & SPI_ERRORS;
+				return SysStatus::Error;
+			}
+			if (sr & (SPI_SR_RXNE | SPI_SR_OVR)) {
+				const T data = *dr;
+				if (received < len) {
+					*rx = data;
+					rx += rx_step;
+					++received;
+				} else _truncated = true;
+			} else if (ended) break;
+			if (ended) continue;
+			if (sr & SPI_SR_TXE) {
+				if (sent < len) {
+					*dr = *tx;
+					tx += tx_step;
+					++sent;
+				} else *dr = tx_step ? static_cast<T>(0xFFFFU) : 0;
+			}
+			if (System::GetTick() - start >= timeout && !_nss_ended) return SysStatus::Timeout;
+		}
+		len = received;
+		return SysStatus::OK;
+	};
+
+	result = _half_word
+		? transfer(reinterpret_cast<volatile SpiHalfwordRegister*>(&SPIx->DR))
+		: transfer(reinterpret_cast<volatile uint8_t*>(&SPIx->DR));
+
+	if (master) {
+		if (result == SysStatus::OK) {
+			while (!WireIdle(sr = SPIx->SR)) {
+				if (System::GetTick() - start >= timeout) {
+					result = SysStatus::Timeout;
+					break;
+				}
 			}
 		}
-		Process();
-		if (_status == SysStatus::Busy && System::GetTick() - tick >= timeout)
-			Finish(SysStatus::Timeout);
+		if (sr & SPI_ERRORS) {
+			_errors = sr & SPI_ERRORS;
+			result = SysStatus::Error;
+		}
 	}
-	return _status;
+
+	SPI_CLEAR_BIT(SPIx->CR1, SPI_CR1_SPE);
+	if (result != SysStatus::OK || !master) ResetPeripheral();
+	if (ss) ss->SetLevel(true);
+	_capacity = static_cast<uint16_t>(len);
+	_rx_remaining = 0;
+	_status = result;
+	if (result == SysStatus::Error) OnError(_errors);
+	return result;
 }
 
 template<typename Frame>
@@ -155,7 +257,10 @@ void SPI::StoreFrame(Frame frame)
 {
 	uint16_t remaining = _rx_remaining;
 	if (remaining) {
-		if (_rx_data) reinterpret_cast<Frame*>(_rx_data)[_capacity - remaining] = frame;
+		if (_rx_data) {
+			*reinterpret_cast<Frame*>(_rx_data) = frame;
+			_rx_data += sizeof(Frame);
+		}
 		_rx_remaining = --remaining;
 		if (!remaining && Master_slave == Master_sel::Master)
 			IRQ_en(IRQ::RXNE, DISABLE);
@@ -185,12 +290,13 @@ void SPI::OnTxEmpty()
 	uint16_t remaining = _tx_remaining;
 	if (remaining || Master_slave == Master_sel::Slave) {
 		const uint8_t* data = remaining ? _tx_data : nullptr;
+		const uint16_t dummy = _tx_data ? 0xFFFFU : 0U;
 		if (!_half_word) {
-			*reinterpret_cast<volatile uint8_t*>(&SPIx->DR) = data ? *data : 0xFFU;
+			*reinterpret_cast<volatile uint8_t*>(&SPIx->DR) = data ? *data : static_cast<uint8_t>(dummy);
 			if (data) _tx_data = data + 1;
 		} else {
 			*reinterpret_cast<volatile SpiHalfwordRegister*>(&SPIx->DR) =
-				data ? *reinterpret_cast<const uint16_t*>(data) : 0xFFFFU;
+				data ? *reinterpret_cast<const uint16_t*>(data) : dummy;
 			if (data) _tx_data = data + 2;
 		}
 		if (remaining) _tx_remaining = --remaining;
@@ -202,13 +308,17 @@ void SPI::OnTxEmpty()
 uint32_t SPI::ReadErrors(uint32_t& sr, uint32_t& remaining)
 {
 	uint32_t errors = sr & SPI_ERRORS;
-	if ((errors & SPI_SR_OVR) && Master_slave == Master_sel::Slave
-		&& (!_rx_remaining || (_mode == Mode::Dma && _dma_rx.HasSelection() && !_dma_rx.GetCount()))) {
-		// Capacity was already filled: lost excess frames are normal truncation.
-		_truncated = true;
-		for (; remaining && (sr & SPI_SR_RXNE); --remaining) {
+	if ((errors & SPI_SR_OVR)
+		&& (!_rx_remaining || ((_dma_pending & SPI_CR2_RXDMAEN) && !_dma_rx.GetCount()))
+		&& (Master_slave == Master_sel::Slave || (SPIx->CR1 & SPI_CR1_RXONLY))) {
+		// Excess frames can arrive before NSS rises or before the RX DMA IRQ stops SCK.
+		if (Master_slave == Master_sel::Slave) _truncated = true;
+		else IRQ_en(IRQ::ERR, DISABLE);
+		while (remaining) {
+			--remaining;
 			(void)ReadFrame();
-			sr = SPIx->SR; // DR then SR clears OVR, including the final discarded frame.
+			sr = SPIx->SR;
+			if (!(sr & SPI_SR_RXNE)) break;
 		}
 		errors &= ~SPI_SR_OVR;
 	}
@@ -230,10 +340,14 @@ void SPI::NssReleased()
 {
 	if (_status != SysStatus::Busy || Master_slave != Master_sel::Slave || _nss_ended)
 		return;
+	_nss_ended = true;
+	if (_mode == Mode::Polling) {
+		SPI_CLEAR_BIT(SPIx->CR1, SPI_CR1_SPE);
+		return;
+	}
 	uint32_t remaining = FifoFrames();
 	uint32_t sr = SPIx->SR;
 	_errors = _errors | ReadErrors(sr, remaining);
-	_nss_ended = true;
 	StopTransfer();
 	__DMB();
 }
@@ -242,94 +356,76 @@ SysStatus SPI::Process()
 {
 	const SysStatus status = _status;
 	if (status != SysStatus::Busy) return status;
-	uint32_t sr = SPIx->SR;
-	if (sr & SPI_ERRORS) {
-		uint32_t remaining = FifoFrames();
-		const uint32_t errors = ReadErrors(sr, remaining);
-		if (errors) _errors = _errors | errors;
-	}
-	if (_errors || _nss_ended) {
-		if (!_nss_ended) StopTransfer(); // NSS already stopped the transfer.
-#if !defined(STM32F4) && !defined(STM32F7)
-		// Channel DMA has no stop TC. At NSS the last request must already be serviced.
-		// Error aborts discard the packet and never use a potentially invalid CNDTR.
-		if (_dma_pending & SPI_CR2_TXDMAEN) {
-			if (_dma_tx.IsEnabled()) return SysStatus::Busy;
+	const uint8_t pending = _dma_pending;
+	if (pending) {
+#if defined(STM32F4) || defined(STM32F7)
+		return SysStatus::Busy; // Stream IRQ also collects the stop TC.
+#else
+		// Channel DMA has no stop TC. NSS or an error already requested the stop.
+		if (!_errors && !_nss_ended) return SysStatus::Busy;
+		if ((pending & SPI_CR2_TXDMAEN) && _dma_tx.IsEnabled()) return SysStatus::Busy;
+		if ((pending & SPI_CR2_RXDMAEN) && _dma_rx.IsEnabled()) return SysStatus::Busy;
+		if (pending & SPI_CR2_TXDMAEN) {
 			if (_dma_tx.GetErrorFlags()) _errors = _errors | static_cast<uint32_t>(Error::DmaTx);
-			if (!_errors) _tx_remaining = static_cast<uint16_t>(_dma_tx.GetCount());
 			_dma_tx.ClearFlags();
-			_dma_pending = _dma_pending & ~SPI_CR2_TXDMAEN;
 		}
-		if (_dma_pending & SPI_CR2_RXDMAEN) {
-			if (_dma_rx.IsEnabled()) return SysStatus::Busy;
+		if (pending & SPI_CR2_RXDMAEN) {
 			if (_dma_rx.GetErrorFlags()) _errors = _errors | static_cast<uint32_t>(Error::DmaRx);
 			if (!_errors) _rx_remaining = static_cast<uint16_t>(_dma_rx.GetCount());
 			_dma_rx.ClearFlags();
-			_dma_pending = _dma_pending & ~SPI_CR2_RXDMAEN;
 		}
+		_dma_pending = 0;
 #endif
 	}
-	if (_dma_pending) return SysStatus::Busy;
-	if (_errors) {
-		Finish(SysStatus::Error);
-		return _status;
-	}
-	if (Master_slave == Master_sel::Slave) {
-		if (!_nss_ended) return SysStatus::Busy;
-	} else {
+
+	const bool slave = Master_slave == Master_sel::Slave;
+	if (slave && !_nss_ended && !_errors) return SysStatus::Busy;
+	uint32_t errors = _errors;
+	bool rx_only = false;
+	if (!slave && !errors) {
 		if (_tx_remaining || _rx_remaining) return SysStatus::Busy;
-		// DMA IRQ may have finished after the initial snapshot; sample the wire now.
-		sr = SPIx->SR;
-#if defined(SPI_CR1_DFF)
-		if (!(sr & SPI_SR_TXE) || (sr & SPI_SR_BSY)) return SysStatus::Busy;
-#else
-		if (sr & (SPI_SR_FTLVL | SPI_SR_BSY)) return SysStatus::Busy;
-#endif
+		const uint32_t sr = SPIx->SR;
+		if (!WireIdle(sr)) return SysStatus::Busy;
+		SPI_CLEAR_BIT(SPIx->CR2, IRQ_MASK | DMA_MASK);
+		// RXONLY was stopped by RX TC. Discard excess clocks by resetting SPI.
+		rx_only = _mode == Mode::Dma && !_tx_data;
+		if (!rx_only) SPI_CLEAR_BIT(SPIx->CR1, SPI_CR1_SPE);
+		errors = _errors | (sr & (rx_only ? SPI_SR_MODF : SPI_ERRORS));
 	}
-	Finish(SysStatus::OK);
+
+	// Return DMA data to the CPU before storing any remaining slave FIFO frames.
+	if (_mode == Mode::Dma && _rx_data) {
+		const uint32_t bytes = (errors ? _capacity : _capacity - _rx_remaining) * (_half_word ? 2U : 1U);
+#if defined(STM32F7)
+		if (_cache_policy == System::CachePolicy::Cacheable) System::CacheInvalidate(_rx_data, bytes);
+#endif
+		if (slave && !errors) _rx_data += bytes;
+	}
+	if (slave && !errors) {
+		uint32_t remaining = FifoFrames();
+		uint32_t sr = SPIx->SR;
+		if (_direction != Direction::TX) DrainRx(sr, remaining);
+		errors = ReadErrors(sr, remaining);
+	}
+	if (slave || rx_only || errors) ResetPeripheral();
+	SlaveSelect(DISABLE);
+	_active_ss = nss_ctrl == NSS_ctrl::Software && _ss.IsValid() ? &_ss : nullptr;
+	__DMB();
+	_status = errors ? SysStatus::Error : SysStatus::OK;
+	if (errors) OnError(errors);
+	else OnComplete();
 	return _status;
 }
 
-// Cache return precedes CPU FIFO-tail stores. Slave NSS may end before its TX
-// buffer: flush prefetched TX on completion as well as on error/timeout.
-void SPI::Finish(SysStatus result, uint32_t errors)
+void SPI::ResetPeripheral()
 {
-	// NSS and the asynchronous error path have already requested a stop.
-	if (!_errors && !_nss_ended) StopTransfer();
-	errors |= _errors;
-#if defined(STM32F7)
-	if (_cache_policy == System::CachePolicy::Cacheable
-		&& _mode == Mode::Dma && _dma_rx.HasSelection() && _rx_data)
-		System::CacheInvalidate(_rx_data, (result == SysStatus::OK && !errors ? _capacity - _rx_remaining : _capacity)
-				* (_half_word ? 2U : 1U));
-#endif
-	if (result == SysStatus::OK) {
-		uint32_t remaining = FifoFrames();
-		uint32_t sr = SPIx->SR;
-		if (_direction != Direction::TX) {
-			DrainRx(sr, remaining);
-			sr = SPIx->SR; // Check for errors after the tail reads and their callbacks.
-		}
-		errors |= ReadErrors(sr, remaining);
-	}
-	if (errors && result == SysStatus::OK) result = SysStatus::Error;
-	if (result != SysStatus::OK || Master_slave == Master_sel::Slave) {
-		uint32_t cr1 = SPIx->CR1 & ~SPI_CR1_SPE;
-		if (Master_slave == Master_sel::Master) cr1 |= SPI_CR1_MSTR;
-		// Tail callbacks may change sources; do not restore those after reset.
-		const uint32_t cr2 = SPIx->CR2 & ~(IRQ_MASK | DMA_MASK);
-		SPI_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
-		SPI_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
-		SPIx->CR1 = cr1;
-		SPIx->CR2 = cr2;
-	}
-	SlaveSelect(DISABLE);
-	_active_ss = &_ss; // Restore the constructor default before notifications/reuse.
-	const bool notify = _mode != Mode::Polling;
-	__DMB();
-	_status = result;
-	if (result == SysStatus::Error) OnError(errors);
-	else if (result == SysStatus::OK && notify) OnComplete();
+	uint32_t cr1 = SPIx->CR1 & ~(SPI_CR1_SPE | SPI_CR1_RXONLY);
+	if (Master_slave == Master_sel::Master) cr1 |= SPI_CR1_MSTR;
+	const uint32_t cr2 = SPIx->CR2 & ~(IRQ_MASK | DMA_MASK);
+	SPI_SET_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
+	SPI_CLEAR_BIT(*reinterpret_cast<volatile uint32_t*>(_instance.rst_reg), _instance.rst_bit);
+	SPIx->CR1 = cr1;
+	SPIx->CR2 = cr2;
 }
 
 void SPI::OnDmaTxComplete()
@@ -354,11 +450,7 @@ void SPI::HandleIRQ()
 	if ((sr & SPI_ERRORS) && (cr2 & SPI_CR2_ERRIE)) errors = ReadErrors(sr, remaining);
 	if (errors) {
 		_errors = _errors | errors;
-#if SPI_USE_ATOMIC
-		SPI_CLEAR_BIT(SPIx->CR2, IRQ_MASK | DMA_MASK);
-#else
-		SPIx->CR2 = cr2 & ~(IRQ_MASK | DMA_MASK);
-#endif
+		StopTransfer();
 		return;
 	}
 	if ((sr & SPI_SR_RXNE) && (cr2 & (SPI_CR2_RXNEIE | SPI_CR2_RXDMAEN)) == SPI_CR2_RXNEIE)
@@ -389,8 +481,6 @@ void SPI::HandleDmaTxIRQ()
 		_dma_tx.RequestStop();
 #endif
 		_tx_remaining = 0; // Normal TC: all requested frames were transferred.
-	} else if (!_errors) {
-		_tx_remaining = static_cast<uint16_t>(_dma_tx.GetCount()); // Early NSS stop.
 	}
 	_dma_tx.ClearFlags();
 	__DMB();
@@ -416,6 +506,8 @@ void SPI::HandleDmaRxIRQ()
 #endif
 	const bool complete = !_errors && !_nss_ended;
 	if (complete) {
+		if (Master_slave == Master_sel::Master && (SPIx->CR1 & SPI_CR1_RXONLY))
+			SPI_CLEAR_BIT(SPIx->CR1, SPI_CR1_SPE);
 		DMA_RX(DISABLE);
 #if !defined(STM32F4) && !defined(STM32F7)
 		_dma_rx.RequestStop();
@@ -497,7 +589,7 @@ void SPI::DeInit()
 		SPI_CLEAR_BIT(SPIx->CR1, SPI_CR1_SPE);
 	}
 	SlaveSelect(DISABLE);
-	_active_ss = &_ss; // Restore the constructor default before notifications/reuse.
+	_active_ss = nullptr;
 	const IRQn_Type no_irq = static_cast<IRQn_Type>(-1);
 	const IRQn_Type irqs[3] = {_instance.irq, _dma_tx.HasSelection() ? _dma_tx.GetIRQn() : no_irq,
 							_dma_rx.HasSelection() ? _dma_rx.GetIRQn() : no_irq};

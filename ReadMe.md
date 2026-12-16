@@ -704,7 +704,7 @@ uart.SetBaud(9600);   // after TC; check SysStatus
 - `Direction::TX`/`RX`/`TXRX` and optional DMA are fixed in the constructor; clock/mode/frame settings go to `SetUp()`.
 - Polling, IRQ and DMA have separate start paths. Starts check required buffers and status `OK`; DMA also checks the required DMA selection. Count (1..65535), buffer width/alignment and operation/pin compatibility are caller preconditions. Common preparation only assigns software state; DMA IRQ sources are configured once in `SetUpDMA()`.
 - After a transfer leaves status `Error`/`Timeout`, use `DeInit()` and `SetUp()` to recover. Missing-buffer/DMA rejections do not change object status. DMA preparation does not access NVIC.
-- `TX` uses transmit-only hardware and one TX DMA. `RX` master uses full duplex: RX DMA plus the TX interrupt for `0xFF`/`0xFFFF` dummy clocks.
+- `TX` uses transmit-only hardware and one TX DMA. Blocking/IRQ receive sends zero frames. `Receive_DMA()` uses RXONLY and RX DMA. In master mode SCK can run past the requested frame count until the RX DMA IRQ stops SPI.
 
 ### Basic usage (blocking mode)
 
@@ -1706,7 +1706,7 @@ uart.SetBaud(9600);   // после TC; проверить SysStatus
 - `Direction::TX`/`RX`/`TXRX` и необязательные DMA фиксируются в конструкторе; частота, режим и формат кадра задаются в `SetUp()`.
 - Polling, IRQ и DMA запускаются раздельно. Проверяются обязательные буферы и статус `OK`; для DMA — ещё наличие нужного DMA. Длину (1..65535), ширину/выравнивание буфера и совместимость операции с выводами обеспечивает вызывающий код. Общая подготовка задаёт только программное состояние; источники DMA IRQ настраиваются один раз в `SetUpDMA()`.
 - После обмена со статусом `Error`/`Timeout` восстановление — через `DeInit()` и `SetUp()`. Отказ из-за отсутствующего буфера/DMA не меняет статус объекта. Подготовка DMA не обращается к NVIC.
-- `TX` использует аппаратную передачу без приёма и один TX DMA. `RX` в режиме master работает как full duplex: RX DMA плюс TX-прерывание для пустых кадров `0xFF`/`0xFFFF`.
+- `TX` использует аппаратную передачу без приёма и один TX DMA. Блокирующий приём и приём по IRQ передают нулевые кадры. `Receive_DMA()` использует RXONLY и RX DMA. В master после последнего нужного кадра возможны дополнительные такты до остановки SPI из RX DMA IRQ.
 
 ### Базовое использование (блокирующий режим)
 
