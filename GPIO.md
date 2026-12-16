@@ -195,19 +195,23 @@ It stores the pointer, pin and AF **without any checks** — the caller passes a
 template<size_t N> class PinArray { PIN pins[N]; ... };
 ```
 
-`PinArray` groups `N` independent pins so you can read or write them as one number. Bit `i` of the value corresponds to pin `i` of the constructor list — and the pins may be on **different ports**.
+`PinArray` groups one or more pins, including pins on **different ports**. All groups support `SetUpAll()`, `ToggleAll()` and individual access through `operator[]`.
 
-Group operations are generated with C++17 fold expressions (`std::index_sequence`) — unrolled at compile time, not a run-time loop:
+`SetUpAll()`, `GetLevelAll()`, `SetLevelAll()` and `ToggleAll()` loop over the pins in array order. Only the constructor uses `std::index_sequence` to initialize the fixed bindings.
 
 ```cpp
-uint32_t GetLevelAll() const {
-    return ((static_cast<uint32_t>(pins[I].GetLevel()) << I) | ...);  // I = 0..N-1
+uint32_t GetLevelAll() const noexcept {
+    static_assert(N <= 32);
+    uint32_t value = 0;
+    for (size_t i = 0; i < N; ++i)
+        value |= static_cast<uint32_t>(pins[i].GetLevel()) << i;
+    return value;
 }
 ```
 
-So `GetLevelAll()`/`SetLevelAll()`/`ToggleAll()` are simply `N` calls of `GetLevel()`/`SetLevel()`/`TogglePin()`. You pay one register access per pin, and a group write is **not** one simultaneous hardware transaction — but your code gets a single call and a single `uint32_t` instead of packing bits by hand.
+Bit `i` of a group value corresponds to pin `i` in the constructor list. Each pin is accessed separately. Toggling a pin reads and writes ODR, so the caller must prevent competing writes to the same port.
 
-- `N` is limited to 1…32 (`static_assert`) — the value must fit a `uint32_t`.
+- `GetLevelAll()`, `SetLevelAll(value)` and `group = value` use a `uint32_t` mask. Calling any of them on a group larger than 32 pins is a compile-time error. For example, `PinArray<56>` can configure 56 LCD lines in one call.
 - Elements are copy-constructed directly, never rebound by assignment.
 - `SetUpAll(type, …)` configures every pin with one common AF (default 0, **not** each pin's stored AF) and returns the first status other than `InitOK`. Outputs start LOW.
 
@@ -556,19 +560,23 @@ PIN led(GPIOA, 5);
 template<size_t N> class PinArray { PIN pins[N]; ... };
 ```
 
-`PinArray` объединяет `N` независимых выводов, чтобы читать и писать их одним числом. Бит `i` значения соответствует выводу `i` из списка конструктора — и выводы могут быть на **разных портах**.
+`PinArray` объединяет один или несколько выводов, в том числе с **разных портов**. Для любой непустой группы доступны `SetUpAll()`, `ToggleAll()` и обращение к отдельному выводу через `operator[]`.
 
-Групповые операции генерируются fold-выражениями C++17 (`std::index_sequence`) — развёрнуты при компиляции, а не цикл во время работы:
+`SetUpAll()`, `GetLevelAll()`, `SetLevelAll()` и `ToggleAll()` обходят выводы в цикле по порядку массива. Только конструктор использует `std::index_sequence` для инициализации неизменяемых привязок.
 
 ```cpp
-uint32_t GetLevelAll() const {
-    return ((static_cast<uint32_t>(pins[I].GetLevel()) << I) | ...);  // I = 0..N-1
+uint32_t GetLevelAll() const noexcept {
+    static_assert(N <= 32);
+    uint32_t value = 0;
+    for (size_t i = 0; i < N; ++i)
+        value |= static_cast<uint32_t>(pins[i].GetLevel()) << i;
+    return value;
 }
 ```
 
-То есть `GetLevelAll()`/`SetLevelAll()`/`ToggleAll()` — это просто `N` вызовов `GetLevel()`/`SetLevel()`/`TogglePin()`. Вы платите одним обращением к регистру на вывод, и групповая запись **не** является одной одновременной аппаратной операцией — зато в коде один вызов и одно значение `uint32_t` вместо ручной упаковки битов.
+Бит `i` в значении группы соответствует выводу `i` из списка конструктора. Драйвер обращается к каждому выводу отдельно. При переключении уровня он читает и записывает ODR, поэтому вызывающий код должен исключить одновременную запись в тот же порт.
 
-- `N` ограничен 1…32 (`static_assert`) — значение должно помещаться в `uint32_t`.
+- `GetLevelAll()`, `SetLevelAll(value)` и `group = value` используют маску `uint32_t`. Вызов любой из этих операций для группы больше 32 пинов вызовет ошибку компиляции. При этом через `PinArray<56>` можно настроить 56 линий LCD одним вызовом.
 - Элементы создаются копированием и никогда не перепривязываются присваиванием.
 - `SetUpAll(type, …)` настраивает все выводы с одним общим AF (по умолчанию 0, **а не** сохранённым AF каждого вывода) и возвращает первый статус, отличный от `InitOK`. Выходы стартуют в LOW.
 

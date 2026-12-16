@@ -130,15 +130,18 @@ The two-pointer overload uses the defaults below. The existing eight-argument co
 ```cpp
 PID::Parameters get_parameters() const;
 void set_parameters(const PID::Parameters& parameters);
+void set_output_limits(float output_min, float output_max);
 ```
 
 The getter returns a copy suitable for application storage. Editing that copy has no effect until `set_parameters()` is called. The setter replaces all six settings first, then clamps the accumulated integral **once using the final new `ki` and `ki_saturation`**. It neither resets previous error/derivative nor runs a control step. With zero `ki`, raw I is held; a later nonzero `ki` applies the limit. No individual or grouped coefficient setters/getters remain. The caller serializes input/parameter changes, calculation, reset and diagnostic reads.
 
 `u()` reads each input once, computes `target - data` and advances one sample. Call it once per configured `dt` seconds; the controller does not measure time or wait. If `dt` changes, the application also updates its actual calling cadence. Repeated calls advance the calculation even if inputs have not changed.
 
-Inputs/settings must be finite, `dt > 0`, `ki_saturation`/`e_deadband >= 0`; there are no constructor/setter validity traps. Zero `dt` returns zero without reading inputs or changing state. Integration remains trapezoidal. The deadband holds I, sets D=0 and refreshes previous error; P remains active. No output clamp or derivative filter is added.
+Inputs/settings must be finite, `dt > 0`, `ki_saturation`/`e_deadband >= 0`; there are no constructor/setter validity traps. Zero `dt` returns zero without reading inputs or changing state. Integration remains trapezoidal. The deadband holds I, sets D=0 and refreshes previous error; P remains active. The derivative is not filtered.
 
-Only accumulated integral, previous error and current derivative are stored. Inline `p_term()`, `i_term()`, `d_term()` use that state and the current gains; updating parameters affects these getters immediately, without a new input read or control step. `Reset()` zeros calculation state/term getters while preserving parameters and inputs. Reset at nonzero error can cause a first-step derivative transient; parameter updates do not guarantee a continuous output.
+Call `set_output_limits(min, max)` once during setup to clamp `u()` and stop integral growth toward a saturated output. The limits apply to P+I+D before any external bias; for a 0–5 V DAC with +1 V bias, use `(-1.0f, 4.0f)`. The controller computes P+I+D once with the updated integral. If the result exceeds a limit, it returns that limit and restores the previous integral only if the I step pushed the output farther out. Reverse steps and exact limit hits are kept. After rollback, i_term() reports the retained contribution for the next sample. `ki_saturation` still limits the I contribution independently. Limits default to `-FLT_MAX..FLT_MAX`, are separate from `Parameters`, and survive `Reset()`/`set_parameters()`. The setter preserves calculation state and takes effect on the next `u()`. Supply finite ordered limits; reapply them after restoring stored parameters.
+
+Along with the configured output limits, only accumulated integral, previous error and current derivative are stored. Inline `p_term()`, `i_term()`, `d_term()` use that state and the current gains; updating parameters affects these getters immediately, without a new input read or control step. `Reset()` zeros calculation state/term getters while preserving parameters, output limits and inputs. Reset at nonzero error can cause a first-step derivative transient; parameter updates do not guarantee a continuous output.
 
 The values below illustrate API usage, not tuning:
 
@@ -159,6 +162,7 @@ void Configure() {
         .dt = 0.001f,
     };
     controller.set_parameters(settings); // Also accepts settings read from storage.
+    controller.set_output_limits(-1.0f, 4.0f); // Before an external +1 V DAC bias.
 }
 
 // Call once per configured dt, after updating measured.
@@ -435,15 +439,18 @@ PID(float kp, float ki, float kd, float ki_saturation, float e_deadband,
 ```cpp
 PID::Parameters get_parameters() const;
 void set_parameters(const PID::Parameters& parameters);
+void set_output_limits(float output_min, float output_max);
 ```
 
 Getter возвращает копию для чтения или сохранения в памяти приложения. Её изменение не влияет на регулятор до вызова `set_parameters()`. Setter сначала заменяет все шесть настроек, затем **один раз ограничивает накопленный интеграл по окончательным новым `ki` и `ki_saturation`**. Предыдущая ошибка и производная не обнуляются, шаг расчёта не выполняется. При нулевом `ki` сырой I сохраняется; последующая установка ненулевого `ki` применяет предел. Отдельные и групповые get/set коэффициентов удалены. Согласование изменения входов/параметров, расчёта, сброса и диагностического чтения обеспечивает приложение.
 
 `u()` читает каждый вход один раз, вычисляет `target - data` и выполняет один шаг. Вызывайте его раз в настроенный `dt` секунд: регулятор не измеряет время и не ждёт. При изменении `dt` приложение меняет и фактический период вызова. Повторные вызовы продвигают расчёт даже при неизменных входах.
 
-Входы/настройки конечные, `dt > 0`, `ki_saturation`/`e_deadband >= 0`; проверок с остановом в конструкторе/setter нет. Нулевой `dt` возвращает ноль без чтения входов и изменения состояния. Интеграл считается трапециями. В зоне нечувствительности I удерживается, D=0, предыдущая ошибка обновляется; P действует. Ограничения выхода и фильтра производной нет.
+Входы/настройки конечные, `dt > 0`, `ki_saturation`/`e_deadband >= 0`; проверок с остановом в конструкторе/setter нет. Нулевой `dt` возвращает ноль без чтения входов и изменения состояния. Интеграл считается трапециями. В зоне нечувствительности I удерживается, D=0, предыдущая ошибка обновляется; P действует. Производная не фильтруется.
 
-Хранятся только накопленный интеграл, предыдущая ошибка и текущая производная. Inline-методы `p_term()`, `i_term()`, `d_term()` используют это состояние и текущие коэффициенты; смена параметров сразу влияет на геттеры без нового чтения входов/шага расчёта. `Reset()` обнуляет состояние и геттеры составляющих, сохраняя параметры и входы. При ненулевой ошибке после сброса возможен первый скачок производной; непрерывность выхода при настройке не гарантируется.
+Вызовите `set_output_limits(min, max)` один раз при настройке: `u()` будет ограничивать выход и останавливать накопление интеграла в сторону насыщения. Границы относятся к P+I+D до внешнего смещения; для ЦАП 0–5 В со смещением +1 В задайте `(-1.0f, 4.0f)`. Регулятор один раз вычисляет P+I+D с обновлённым интегралом. Если результат вышел за границу, регулятор возвращает граничное значение и отменяет только приращение I в сторону насыщения. При движении обратно или точном попадании на границу приращение сохраняется. После отката i_term() показывает вклад, сохранённый для следующего шага. `ki_saturation` независимо ограничивает величину I. По умолчанию границы `-FLT_MAX..FLT_MAX`; они хранятся отдельно от `Parameters` и сохраняются при `Reset()`/`set_parameters()`. Setter сохраняет состояние расчёта; границы действуют со следующего `u()`. Передавайте конечные упорядоченные границы и задавайте их заново после восстановления настроек из памяти.
+
+Помимо заданных границ выхода хранятся только накопленный интеграл, предыдущая ошибка и текущая производная. Inline-методы `p_term()`, `i_term()`, `d_term()` используют это состояние и текущие коэффициенты; смена параметров сразу влияет на геттеры без нового чтения входов/шага расчёта. `Reset()` обнуляет состояние и геттеры составляющих, сохраняя параметры, границы выхода и входы. При ненулевой ошибке после сброса возможен первый скачок производной; непрерывность выхода при настройке не гарантируется.
 
 Значения ниже показывают API, а не настройку регулятора:
 
@@ -464,6 +471,7 @@ void Configure() {
         .dt = 0.001f,
     };
     controller.set_parameters(settings); // Здесь же можно передать настройки, прочитанные из памяти.
+    controller.set_output_limits(-1.0f, 4.0f); // До внешнего смещения ЦАП на +1 В.
 }
 
 // Вызывать раз в настроенный dt, после обновления measured.

@@ -246,7 +246,9 @@ public:
 // ---------------------------------------------------------------------------
 
 /**
- * @brief Copy N fixed pin bindings into a group, N=1..32.
+ * @brief Copy N fixed pin bindings into a nonempty group.
+ * SetUpAll, ToggleAll and indexing support groups larger than 32 pins.
+ * GetLevelAll, SetLevelAll and assignment from uint32_t require N <= 32.
  * Group bit i corresponds to constructor pin i, even across different ports.
  * Operations visit pins individually; a group write is not one simultaneous
  * hardware transaction. SetUpAll uses its explicit common AF (default 0).
@@ -262,47 +264,15 @@ public:
 template<size_t N>
 class PinArray
 {
-	static_assert(N > 0,   "PinArray: must have at least 1 pin");
-	static_assert(N <= 32, "PinArray: maximum 32 pins allowed");
+	static_assert(N > 0, "PinArray: must have at least 1 pin");
 
 private:
 	PIN pins[N];
 
+	// PIN bindings are immutable, so construct each element directly.
 	template<size_t... I>
 	constexpr PinArray(const PIN (&values)[N], std::index_sequence<I...>)
 		: pins{values[I]...} {}
-
-	template<size_t... I>
-	SysInitStatus SetUpAllImpl(std::index_sequence<I...>,
-							   PIN::TYPE         type,
-							   PIN::OUTPUT_SPEED  speed,
-							   uint8_t            af)
-	{
-		SysInitStatus result = SysInitStatus::InitOK;
-		([&] {
-			const SysInitStatus current = pins[I].SetUp(type, speed, af);
-			if (result == SysInitStatus::InitOK) result = current;
-		}(), ...);
-		return result;
-	}
-
-	template<size_t... I>
-	uint32_t GetLevelImpl(std::index_sequence<I...>) const noexcept
-	{
-		return ((static_cast<uint32_t>(pins[I].GetLevel()) << I) | ...);
-	}
-
-	template<size_t... I>
-	void SetLevelImpl(uint32_t value, std::index_sequence<I...>) noexcept
-	{
-		(pins[I].SetLevel(static_cast<bool>((value >> I) & 0x1u)), ...);
-	}
-
-	template<size_t... I>
-	void ToggleAllImpl(std::index_sequence<I...>) noexcept
-	{
-		(pins[I].TogglePin(), ...);
-	}
 
 public:
 	constexpr explicit PinArray(const PIN (&_pins)[N])
@@ -311,7 +281,7 @@ public:
 	/// Configure all pins with a common AF and Low speed; returns the first non-InitOK result.
 	SysInitStatus SetUpAll(PIN::TYPE type, uint8_t af)
 	{
-		return SetUpAllImpl(std::make_index_sequence<N>{}, type, PIN::OUTPUT_SPEED::Low, af);
+		return SetUpAll(type, PIN::OUTPUT_SPEED::Low, af);
 	}
 
 	/// Configure every pin, retaining the first error while still visiting the remaining pins.
@@ -319,22 +289,35 @@ public:
 						   PIN::OUTPUT_SPEED  speed = PIN::OUTPUT_SPEED::Low,
 						   uint8_t            af    = 0)
 	{
-		return SetUpAllImpl(std::make_index_sequence<N>{}, type, speed, af);
+		SysInitStatus result = SysInitStatus::InitOK;
+		for (auto& pin : pins) {
+			const auto current = pin.SetUp(type, speed, af);
+			if (result == SysInitStatus::InitOK) result = current;
+		}
+		return result;
 	}
 
 	uint32_t GetLevelAll() const noexcept
 	{
-		return GetLevelImpl(std::make_index_sequence<N>{});
+		static_assert(N <= 32, "PinArray::GetLevelAll: at most 32 pins fit in uint32_t");
+		uint32_t value = 0;
+		for (size_t i = 0; i < N; ++i)
+			value |= static_cast<uint32_t>(pins[i].GetLevel()) << i;
+		return value;
 	}
 
 	void SetLevelAll(uint32_t value) noexcept
 	{
-		SetLevelImpl(value, std::make_index_sequence<N>{});
+		static_assert(N <= 32, "PinArray::SetLevelAll: at most 32 pins fit in uint32_t");
+		for (auto& pin : pins) {
+			pin.SetLevel(value & 1U);
+			value >>= 1;
+		}
 	}
 
 	void ToggleAll() noexcept
 	{
-		ToggleAllImpl(std::make_index_sequence<N>{});
+		for (auto& pin : pins) pin.TogglePin();
 	}
 
 	PinArray& operator=(uint32_t value) noexcept { SetLevelAll(value); return *this; }

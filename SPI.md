@@ -76,7 +76,7 @@ constinit SPI bus(SPI::_1::instance, SPI::Direction::TXRX,
 | Direction | Hardware mode | Allowed methods |
 | --- | --- | --- |
 | `TX` | bidirectional one-line output (BIDIMODE/BIDIOE); no RX work, no second DMA | `Send` |
-| `RX` | full duplex, RXONLY cleared; master clocks with dummy frames from the TX interrupt, slave only receives | `Receive` |
+| `RX` | Full duplex with zero TX frames for polling and IRQ, hardware RXONLY for DMA | `Receive` |
 | `TXRX` | full duplex | `Send` (RX discarded), `Receive` (dummy TX), `SendReceive` |
 
 The caller selects a method compatible with the fixed direction and connected data pins; transfer starts do not check this again.
@@ -182,7 +182,7 @@ With IRQ/DMA transfers, release CS only after `Process()` reports physical compl
 - `uint16_t` buffer → `len` half-words (2·`len` bytes), 16-bit accesses, 2-byte alignment.
 - On F7/G0/G4 the RX FIFO threshold matches the frame size; there is no implicit packing.
 
-**What each operation transmits:** `Send` sends your frames and discards RX; `Receive` sends dummy frames (`0xFF` / `0xFFFF`) and stores RX; `SendReceive` uses both buffers. `Receive_DMA` uses two-line reception with dummy clocking (RXONLY is not used).
+`Send` sends your frames and discards RX in full duplex. `Receive` and `Receive_IRQ` send zero frames and store the response. `Send_Receive` uses both buffers. `Receive_DMA` enables hardware RXONLY and uses RX DMA.
 
 | Mode | Methods | Returned `OK` means |
 | --- | --- | --- |
@@ -193,7 +193,7 @@ With IRQ/DMA transfers, release CS only after `Process()` reports physical compl
 | Constructor direction | Operations | Servicing |
 | --- | --- | --- |
 | `TX` | `Send` | TX only: TX DMA or TX IRQ |
-| `RX` | `Receive` | master: RX DMA/IRQ + dummy TX from IRQ; slave: RX only |
+| `RX` | `Receive` | Zero TX frames for polling/IRQ, one RX DMA channel or stream for DMA |
 | `TXRX` | `Send`, `Receive`, `SendReceive` | both directions; a direction without DMA is served by the SPI IRQ |
 
 DMA binding does not remove blocking or IRQ methods. Example — `RX` master on G0 with one DMA and no MOSI:
@@ -206,15 +206,14 @@ constinit SPI bus(SPI::_1::instance, SPI::Direction::RX, SPI::_1::SCK::PA5,
 // Call Process() from main; use the buffer only after it returns OK.
 ```
 
-**Separate start paths.** Blocking, IRQ and DMA methods call `StartPolling`,
-`StartIRQ` and `StartDMA` respectively. Within each family, Send/Receive/SendReceive
-share one start function; there is no common start that dispatches on a mode.
-Small inline helpers prepare common state and enable SPI. Preparation has no
-register accesses or FIFO drain: `OK` means the previous transfer already stopped
-SPI/requests, cleared pending DMA and left no errors. Only buffers, counters,
-packet flags and the transfer method are assigned. IRQ/DMA starts set their SPI
-request/IRQ gates once; polling does not access CR2 during start. Manual low-level
-control must preserve this idle state before using a transfer method.
+The blocking master waits for TXE, writes one frame, waits for RXNE and reads
+DR before sending the next frame. `Receive` writes zeros. `Send` in TXRX mode
+reads and discards the reply. TX-only mode skips the RX step. After the last
+frame the master waits for the wire to go idle before releasing CS.
+Blocking transfers advance local buffer pointers and return the final status.
+IRQ/DMA keep the state of each SPI instance until `Process()` completes the
+operation. The start routines rely on the idle state established by the previous
+transfer or by `SetUp()`.
 
 **Caller contract.** Every call checks the required buffer pointers and status;
 DMA calls additionally check that the required TX/RX DMA exists. The caller
@@ -369,9 +368,12 @@ if (bus.SetUp(SPI::Master_sel::Master, SPI::NSS_ctrl::Software) == SysInitStatus
 | `Receive_DMA` | RX |
 | `SendReceive_DMA` | TX and RX |
 
-- `RX` master: only RX DMA; dummy frames come from the TX interrupt. `RX` slave: only RX DMA.
+- `Receive_DMA` uses RXONLY. The master clocks continuously until RX DMA TC
+  clears SPE in its IRQ. The DMA buffer contains at most `len` frames. Extra
+  SCK edges can occur between the last requested frame and IRQ service.
+  Slave completion is still driven by NSS. [STM32 reference manual, RXONLY and SPI disable](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32bit-mcus-stmicroelectronics.pdf#page=1841)
 - `TX`: only TX DMA, no receive work.
-- `TXRX`: a direction without DMA is served by the SPI interrupt (dummy TX or discarded RX). At high SCK, interrupt latency becomes the limit.
+- `Send_DMA` in `TXRX` discards RX through the SPI interrupt when RX DMA is absent. Service latency limits the SCK rate in this case.
 - `Send_DMA(..., minc = DISABLE)` repeats the first frame.
 - DMA buffers must be in DMA-accessible memory.
 
@@ -402,7 +404,7 @@ Byte length = frame count × frame width.
 
 - Cacheable RX buffers on F7 must own complete 32-byte lines, including padding. Do not read or write them while `Busy`.
 - With `NonCacheable`, SPI skips all cache calls without checking DTCM, MPU, linker records or D-cache state. With default `Cacheable`, System calls CMSIS directly. F4/G0/G4/L0 compile these calls out.
-- For `TXRX` DMA dummy feeding the all-ones source is a constant in Flash; the separate discard word is never touched by the CPU, so it needs no cache handover.
+- The DMA discard word for `Send_DMA` needs no cache handover because the CPU never reads it.
 - For simultaneous TX/RX use **different** buffers — receiving into a TX buffer DMA has not yet read corrupts the transmission.
 
 ```cpp
@@ -450,7 +452,7 @@ Cache operations and their argument evaluation are compiled only for F7.
 | `OnDmaTxComplete`, `OnDmaRxComplete` | slave continuation after DMA | the handler has already updated the count; call the base to keep dummy TX/discard RX servicing |
 | `OnComplete`, `OnError` | notifications | empty by default |
 
-Byte/word callbacks also run during blocking polling or the final FIFO drain, in the calling/`main` context.
+Byte/word callbacks can also run in `main` during the final FIFO drain of an async transfer. Blocking transfers move frames directly and report hardware errors through `OnError()`.
 
 ```cpp
 class Link : public SPI {
@@ -636,11 +638,10 @@ void ResetBus() {
 ### Master RX with only RX DMA
 
 Use this configuration when the peripheral can supply data without a MOSI
-command. Connect SCK, MISO and CS. The SPI TX interrupt feeds dummy frames
-internally to generate the clock while RX DMA fills the buffer. Call `Setup()`
-once. After `StartRead()` returns `OK`, call `bus.Process()` from main until it
-returns a terminal status. Read `samples` on `OK`. Choose the divider so the
-TX IRQ can keep up with SCK. Place the buffer in DMA-accessible RAM.
+command and tolerates extra SCK edges. Connect SCK, MISO and CS. SPI generates
+SCK in RXONLY until the RX DMA IRQ disables it. After `StartRead()` returns
+`OK`, call `bus.Process()` from main until it returns a terminal status. Read
+`samples` on `OK`. Place the buffer in DMA-accessible RAM.
 
 ```cpp
 #include "spi.hpp"
@@ -778,7 +779,7 @@ void Poll() {
 
 ### Inherited callbacks, IRQ/DMA completion and per-transfer CS
 
-SPI completion differs from USART: OnComplete/OnError are published by Process in main. Frame callbacks can run in IRQ, polling or the final drain. SPI's DMA callbacks still need their base methods for slave continuation. Start one operation, keep buffers/CS alive, and call Process regularly; GetStatus alone does not finish it. Here StartTransfer selects IRQ or DMA and overrides the default CS for that transaction. For 16-bit frames configure Half_Word once and pass uint16_t buffers; len is a frame count. Never use Enable/Disable, DMA_TX/DMA_RX or raw IRQ_en to abort a driver-owned transaction; use the documented teardown path.
+For async SPI, Process calls OnComplete or OnError in main. Frame callbacks run in the SPI IRQ and during the final FIFO drain. Call the base DMA callbacks to keep servicing the slave after DMA completes. Keep buffers and CS alive and call Process until the transfer finishes. StartTransfer in this example selects IRQ or DMA and overrides CS for one transfer. For 16-bit frames configure Half_Word once and pass uint16_t buffers. The length counts frames. Use DeInit to cancel an active transfer.
 
 ```cpp
 #include "spi.hpp"
@@ -940,7 +941,7 @@ void Poll() {
 | Направление | Аппаратный режим | Разрешённые методы |
 | --- | --- | --- |
 | `TX` | однопроводной выход (BIDIMODE/BIDIOE); без RX и второго DMA | `Send` |
-| `RX` | full duplex, RXONLY сброшен; master тактирует пустыми кадрами из TX-прерывания, slave только принимает | `Receive` |
+| `RX` | Full duplex с нулевыми TX-кадрами для polling и IRQ, аппаратный RXONLY для DMA | `Receive` |
 | `TXRX` | full duplex | `Send` (RX отбрасывается), `Receive` (пустые TX), `SendReceive` |
 
 Вызывающий код выбирает метод, совместимый с закреплённым направлением и подключёнными выводами данных; при запуске это повторно не проверяется.
@@ -1048,7 +1049,7 @@ cs.SetLevel(1);
 - буфер `uint16_t` → `len` полуслов (2·`len` байт), 16-битные обращения, выравнивание на 2 байта;
 - на F7/G0/G4 порог RX FIFO соответствует размеру кадра, неявной упаковки нет.
 
-**Что передаёт каждая операция:** `Send` передаёт ваши кадры и отбрасывает RX; `Receive` передаёт пустые кадры (`0xFF` / `0xFFFF`) и сохраняет RX; `SendReceive` использует оба буфера. `Receive_DMA` использует двухпроводной приём с пустыми кадрами (RXONLY не используется).
+`Send` передаёт ваши кадры и отбрасывает RX в full duplex. `Receive` и `Receive_IRQ` отправляют нулевые кадры и сохраняют принятые данные. `Send_Receive` использует оба буфера. `Receive_DMA` включает аппаратный RXONLY и использует RX DMA.
 
 | Режим | Методы | Значение `OK` при возврате |
 | --- | --- | --- |
@@ -1059,7 +1060,7 @@ cs.SetLevel(1);
 | Направление конструктора | Операции | Обслуживание |
 | --- | --- | --- |
 | `TX` | `Send` | только TX: TX DMA или TX IRQ |
-| `RX` | `Receive` | master: RX DMA/IRQ + пустые TX из прерывания; slave: только RX |
+| `RX` | `Receive` | Нулевые TX-кадры для polling и IRQ, один канал или поток RX DMA для DMA |
 | `TXRX` | `Send`, `Receive`, `SendReceive` | оба направления; направление без DMA обслуживает прерывание SPI |
 
 Привязанный DMA не отменяет блокирующие методы и методы IRQ. Пример — `RX` master на G0 с одним DMA и без MOSI:
@@ -1072,16 +1073,14 @@ constinit SPI bus(SPI::_1::instance, SPI::Direction::RX, SPI::_1::SCK::PA5,
 // Вызывать Process() из main; использовать буфер только после OK.
 ```
 
-**Раздельные пути запуска.** Блокирующие методы, IRQ и DMA вызывают соответственно
-`StartPolling`, `StartIRQ` и `StartDMA`. Внутри каждой группы Send/Receive/SendReceive
-используют одну функцию запуска; общего старта с выбором по режиму нет.
-Небольшие inline-функции готовят общее состояние и включают SPI. Подготовка не
-обращается к регистрам и не вычитывает FIFO: при `OK` предыдущий обмен уже
-остановил SPI/запросы, завершил ожидающие DMA и не оставил ошибок. Записываются
-только буферы, счётчики, признаки пакета и способ обмена. IRQ/DMA-запуск один раз
-устанавливает свои источники SPI; polling при запуске не обращается к CR2.
-При ручном низкоуровневом управлении это состояние покоя нужно сохранить перед
-вызовом метода обмена.
+В блокирующем режиме Master ждёт TXE, записывает один кадр, ждёт RXNE и читает
+DR. Только после этого он передаёт следующий кадр. `Receive` передаёт нули.
+В режиме TXRX метод `Send` читает и отбрасывает ответ. В режиме TX приём
+отключён. После последнего кадра Master ждёт окончания передачи и отпускает CS.
+Блокирующие методы сдвигают локальные указатели на буферы и возвращают итоговый
+статус. Состояние IRQ/DMA хранится отдельно для каждого экземпляра SPI
+до завершения `Process()`. Запуск опирается на состояние покоя после предыдущего
+обмена или `SetUp()`.
 
 **Ответственность вызывающего кода.** Каждый вызов проверяет обязательные указатели
 буферов и статус; DMA-вызовы дополнительно проверяют наличие нужного TX/RX DMA.
@@ -1227,9 +1226,12 @@ constinit SPI bus(SPI::_1::instance, SPI::Direction::TXRX, SPI::_1::SCK::PA5,
 | `Receive_DMA` | RX |
 | `SendReceive_DMA` | TX и RX |
 
-- `RX` master: только RX DMA, пустые кадры выдаёт TX-прерывание. `RX` slave: только RX DMA.
+- `Receive_DMA` использует RXONLY. В master такты идут до сброса SPE в обработчике
+  RX DMA TC. В буфер записывается до `len` кадров. Между последним кадром и
+  входом в IRQ возможны дополнительные импульсы SCK. В slave обмен заканчивается
+  по NSS. [Справочник STM32, остановка SPI в RXONLY](https://www.st.com/resource/en/reference_manual/rm0440-stm32g4-series-advanced-armbased-32-bit-mcus-stmicroelectronics.pdf#page=1841)
 - `TX`: только TX DMA, без обслуживания RX.
-- `TXRX`: направление без DMA обслуживает прерывание SPI. Частота SCK должна учитывать задержку прерываний.
+- При `Send_DMA` в `TXRX` прерывание SPI отбрасывает принятые данные, если RX DMA не задан. Задержка его обслуживания ограничивает частоту SCK.
 - `minc = DISABLE` повторяет первый TX-кадр.
 - Буферы должны быть доступны DMA.
 
@@ -1259,7 +1261,7 @@ constinit SPI bus(S::instance, SPI::Direction::TXRX,
 - Процессор не обращается к активным RX-линиям кеша и не меняет TX-буфер во время обмена.
 - При `NonCacheable` SPI пропускает все вызовы кеша без проверки DTCM, MPU, таблицы линкера или состояния D-cache. При `Cacheable` System напрямую вызывает CMSIS. На F4/G0/G4/L0 эти вызовы исключены при компиляции.
 - Для одновременного TX/RX используйте **разные** буферы: приём в ещё не прочитанные DMA исходные данные портит передачу.
-- Источник пустых кадров для `TXRX` — неизменяемая константа во Flash; слово для отбрасываемых данных процессор не читает и не меняет.
+- Слово для данных, отбрасываемых `Send_DMA`, не требует обслуживания кеша. Процессор его не читает.
 
 ```cpp
 alignas(32) static uint16_t rx[64]; // Владеет всеми затронутыми кеш-линиями.
@@ -1301,7 +1303,7 @@ slave-пакета чтение остановленного счётчика п
 | `OnDmaTxComplete`, `OnDmaRxComplete` | продолжение slave после DMA | счётчик уже обновлён обработчиком; вызывайте базовую реализацию для пустых TX/отбрасывания лишних RX |
 | `OnComplete`, `OnError` | уведомления | по умолчанию пустые |
 
-Покадровые callback могут выполняться также из блокирующего вызова или при дочитывании FIFO в `main`. Менять реестр и привязки из callback запрещено.
+Покадровые callback также могут выполняться в `main` при дочитывании FIFO асинхронного обмена. Блокирующий путь сам обрабатывает кадры и сообщает аппаратные ошибки через `OnError()`. Менять реестр и привязки из callback запрещено.
 
 ```cpp
 class Link : public SPI {
@@ -1492,13 +1494,11 @@ void ResetBus() {
 
 ### Master RX с одним DMA на приём
 
-Этот вариант подходит, если устройство выдаёт данные без команды на MOSI.
-Подключите SCK, MISO и CS. Прерывание TX подаёт в SPI фиктивные кадры для
-генерации тактов, а RX DMA заполняет буфер. Вызовите `Setup()` один раз.
-После успешного `StartRead()` вызывайте `bus.Process()` из main до
-завершения обмена. Читайте `samples` при результате `OK`. Подберите
-делитель так, чтобы TX IRQ успевал за SCK. Разместите буфер в RAM,
-доступной DMA.
+Этот вариант подходит, если устройство выдаёт данные без команды на MOSI
+и допускает дополнительные импульсы SCK. Подключите SCK, MISO и CS. SPI
+генерирует SCK в RXONLY до его отключения из RX DMA IRQ. После успешного
+`StartRead()` вызывайте `bus.Process()` из main до завершения обмена.
+Читайте `samples` при результате `OK`. Разместите буфер в RAM, доступной DMA.
 
 ```cpp
 #include "spi.hpp"
@@ -1639,7 +1639,7 @@ void Poll() {
 
 ### Наследование, завершение IRQ/DMA и CS на одну транзакцию
 
-Завершение SPI отличается от USART: OnComplete/OnError вызываются Process в main. Байтовые callbacks могут выполняться в IRQ, polling и при чтении хвоста. Для DMA-callback SPI по-прежнему нужен вызов базы, чтобы сохранить продолжение slave. Запускайте одну операцию, сохраняйте буферы/CS и регулярно вызывайте Process; одного GetStatus недостаточно. Здесь StartTransfer выбирает IRQ или DMA и задаёт CS на одну транзакцию. Для 16 бит сначала настройте Half_Word и передавайте uint16_t; len означает число кадров. Не обрывайте штатную транзакцию через Enable/Disable, DMA_TX/DMA_RX или raw IRQ_en — используйте документированное освобождение.
+В асинхронном SPI Process вызывает OnComplete или OnError из main. Покадровые callback вызываются при обработке SPI IRQ и при дочитывании FIFO. Вызывайте базовые DMA-callback, чтобы продолжить обслуживание slave после DMA. Сохраняйте буферы и CS и вызывайте Process до завершения обмена. StartTransfer в этом примере выбирает IRQ или DMA и задаёт CS на один обмен. Для 16 бит настройте Half_Word и передавайте буферы uint16_t. Длина задаётся в кадрах. Для отмены активного обмена вызывайте DeInit.
 
 ```cpp
 #include "spi.hpp"

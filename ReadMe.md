@@ -108,6 +108,7 @@ When the library is enabled, CMake always builds the core. Add optional module n
 | [I2C](I2C.md) | I2C master | `I2C` |
 | [TIM](TIM.md) | Timers, PWM, capture and pulse generation | `TIM` |
 | [RTC](RTC.md) | Calendar, alarms, WakeUp and timestamp | `RTC` |
+| [LCD](LCD.md) | Segment LCD controller on STM32L0 | `LCD` |
 | [EXTI](EXTI.md) | External GPIO interrupts | `EXTI` |
 | [ADC](ADC.md) | Analog-to-digital conversion | `ADC` |
 | [DAC](DAC.md) | Digital-to-analog conversion | `DAC` |
@@ -187,6 +188,7 @@ and [TIM channel IRQs without pins](TIM.md#several-channel-interrupts-without-gp
 | [ADC.md](ADC.md) | single and continuous conversion, DMA and triggers |
 | [Modbus.md](Modbus.md) | RTU Master requests and results, Slave parsing and replies, RS-485 and IDLE timing |
 | [RTC.md](RTC.md) | `RTC_cl`: calendar, WakeUp timer, alarms, timestamp, calibration |
+| [LCD.md](LCD.md) | STM32L0 segment LCD registers, frame timing, contrast and digit masks |
 | [EXTI.md](EXTI.md) | external GPIO interrupts, inherited callback, shared-vector limits |
 | [BXCAN.md](BXCAN.md) | classic CAN, compile-time bit timing, receive filters, polling and IRQ |
 | [FDCAN.md](FDCAN.md) | Classic CAN and CAN FD with BRS on G0/G4, shared clock, filters and IRQ |
@@ -704,7 +706,7 @@ uart.SetBaud(9600);   // after TC; check SysStatus
 - `Direction::TX`/`RX`/`TXRX` and optional DMA are fixed in the constructor; clock/mode/frame settings go to `SetUp()`.
 - Polling, IRQ and DMA have separate start paths. Starts check required buffers and status `OK`; DMA also checks the required DMA selection. Count (1..65535), buffer width/alignment and operation/pin compatibility are caller preconditions. Common preparation only assigns software state; DMA IRQ sources are configured once in `SetUpDMA()`.
 - After a transfer leaves status `Error`/`Timeout`, use `DeInit()` and `SetUp()` to recover. Missing-buffer/DMA rejections do not change object status. DMA preparation does not access NVIC.
-- `TX` uses transmit-only hardware and one TX DMA. `RX` master uses full duplex: RX DMA plus the TX interrupt for `0xFF`/`0xFFFF` dummy clocks.
+- `TX` uses transmit-only hardware and one TX DMA. Blocking/IRQ receive sends zero frames. `Receive_DMA()` uses RXONLY and RX DMA. In master mode SCK can run past the requested frame count until the RX DMA IRQ stops SPI.
 
 ### Basic usage (blocking mode)
 
@@ -1110,6 +1112,7 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | [I2C](I2C.md) | Ведущий I2C | `I2C` |
 | [TIM](TIM.md) | Таймеры, ШИМ, захват и генерация импульсов | `TIM` |
 | [RTC](RTC.md) | Календарь, будильники, WakeUp и метки времени | `RTC` |
+| [LCD](LCD.md) | Контроллер сегментного ЖКИ STM32L0 | `LCD` |
 | [EXTI](EXTI.md) | Внешние прерывания GPIO | `EXTI` |
 | [ADC](ADC.md) | Аналого-цифровое преобразование | `ADC` |
 | [DAC](DAC.md) | Цифро-аналоговое преобразование | `DAC` |
@@ -1189,6 +1192,7 @@ System, GPIO и RCC также поддерживают **STM32L0/G4** с выб
 | [ADC.md](ADC.md) | одиночное и непрерывное преобразование, DMA и триггеры |
 | [Modbus.md](Modbus.md#русский) | запросы и результаты Master, разбор запросов и ответы Slave, RS-485 и границы по IDLE |
 | [RTC.md](RTC.md) | `RTC_cl`: календарь, таймер пробуждения, будильники, timestamp, калибровка |
+| [LCD.md](LCD.md) | Регистры сегментного ЖКИ на STM32L0, частота кадров, контраст и маски разрядов |
 | [EXTI.md](EXTI.md) | внешние прерывания GPIO, callback через наследование, ограничения общих векторов |
 | [BXCAN.md](BXCAN.md) | классический CAN, расчёт таймингов при сборке, фильтры, опрос и IRQ |
 | [FDCAN.md](FDCAN.md) | Classic CAN и CAN FD с BRS на G0/G4, общие такты, фильтры и IRQ |
@@ -1706,7 +1710,7 @@ uart.SetBaud(9600);   // после TC; проверить SysStatus
 - `Direction::TX`/`RX`/`TXRX` и необязательные DMA фиксируются в конструкторе; частота, режим и формат кадра задаются в `SetUp()`.
 - Polling, IRQ и DMA запускаются раздельно. Проверяются обязательные буферы и статус `OK`; для DMA — ещё наличие нужного DMA. Длину (1..65535), ширину/выравнивание буфера и совместимость операции с выводами обеспечивает вызывающий код. Общая подготовка задаёт только программное состояние; источники DMA IRQ настраиваются один раз в `SetUpDMA()`.
 - После обмена со статусом `Error`/`Timeout` восстановление — через `DeInit()` и `SetUp()`. Отказ из-за отсутствующего буфера/DMA не меняет статус объекта. Подготовка DMA не обращается к NVIC.
-- `TX` использует аппаратную передачу без приёма и один TX DMA. `RX` в режиме master работает как full duplex: RX DMA плюс TX-прерывание для пустых кадров `0xFF`/`0xFFFF`.
+- `TX` использует аппаратную передачу без приёма и один TX DMA. Блокирующий приём и приём по IRQ передают нулевые кадры. `Receive_DMA()` использует RXONLY и RX DMA. В master после последнего нужного кадра возможны дополнительные такты до остановки SPI из RX DMA IRQ.
 
 ### Базовое использование (блокирующий режим)
 

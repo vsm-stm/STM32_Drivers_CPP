@@ -6,9 +6,9 @@
  * System/RCC first. SetUp() fixes clock polarity/phase, divider and 8/16-bit frame
  * width. Direction and optional DMA selections are fixed by the constructor.
  * TX uses transmit-only BIDIMODE/BIDIOE and needs no RX DMA or RX IRQ.
- * RX uses full duplex without RXONLY: master TX IRQ supplies 0xFF/0xFFFF dummy
- * frames; slave RX needs no dummy writer. TXRX permits Send, Receive and simultaneous
- * Send/Receive; Send consumes/discards RX and Receive supplies dummy frames.
+ * Receive and Receive_IRQ clock zero frames in full duplex. Receive_DMA uses
+ * RXONLY with RX DMA. In master mode its RX DMA IRQ stops SCK, which can run
+ * past the requested frame count until that IRQ executes.
  *
  * Pins and chip select
  * --------------------
@@ -286,7 +286,8 @@ public:
 	 * Slave requires hardware NSS; configure EXTI on the same pin in the application.
 	 * Byte uses 8-bit DR access and the 8-bit RX threshold on F7/G0/G4; Half_Word
 	 * uses 16-bit DR access, the half-word threshold and 16-bit DMA transfers.
-	 * TX sets BIDIMODE/BIDIOE; RX/TXRX leave RXONLY clear. Default NSS is Hard;
+	 * TX sets BIDIMODE/BIDIOE. Receive_DMA sets RXONLY during the transfer.
+	 * Default NSS is Hard.
 	 * Owned DMA objects are configured here, after constructor DMAReq validation, with separate
 	 * registration per direction. On failure only newly acquired resources are
 	 * released. No DMA is required for blocking/IRQ calls. Pass Software explicitly
@@ -334,7 +335,7 @@ public:
 	/// Active-low software master CS: current operation's pin, or constructor SS.
 	/// Hard NSS, slave mode and absent CS are untouched.
 	void SlaveSelect(FunctionalState en) {
-		if (SPIx && nss_ctrl == NSS_ctrl::Software && _active_ss->IsValid()) _active_ss->SetLevel(!en);
+		if (_active_ss) _active_ss->SetLevel(!en);
 	}
 	/// Raw request gates; normal transfers manage them in start/stop order.
 	void DMA_TX(FunctionalState en) {
@@ -367,10 +368,11 @@ public:
 	 * buffer width/alignment and compatibility with the fixed pins/direction.
 	 * These arguments are not checked. After a transfer Error/Timeout, use
 	 * DeInit()/SetUp() before starting again.
-	 * TXRX Send discards RX; TX-only has no RX. Master Receive sends dummy frames.
+	 * Master waits for TXE, writes one frame, then waits for RXNE and reads DR.
+	 * Receive writes zeros. TXRX Send discards RX. TX-only skips the RX step.
 	 * A slave buffer is capacity; NSS ends a shorter packet and excess RX is
 	 * discarded with IsTruncated() set. The user's EXTI must still call NssReleased().
-	 * No OnComplete notification for blocking calls. Hardware errors call OnError().
+	 * Blocking calls handle frames directly. Hardware errors call OnError().
 	 * RX data on Error/Timeout must be discarded.
 	 */
 	SysStatus Send(uint8_t* data, uint32_t len, uint32_t timeout = 100, PIN* ss = nullptr)
@@ -421,10 +423,9 @@ public:
 	 * SetUp() registers DMA handlers; each transfer enables the DMA sources
 	 * while programming the buffer and count.
 	 * Send_DMA requires TX DMA; Receive_DMA requires RX DMA; SendReceive_DMA both.
-	 * Direction::TX uses only TX DMA. Direction::RX master uses RX DMA plus TX IRQ
-	 * for dummy clocks; slave RX uses only RX DMA. It never needs a second DMA.
-	 * In TXRX with one DMA direction, the other is serviced by SPI IRQ (dummy TX
-	 * or discarded RX). Both DMA directions reduce TXRX per-frame IRQ overhead.
+	 * Receive_DMA enables RXONLY and uses only RX DMA. In master mode RX DMA TC
+	 * stops SPI from its IRQ, so extra SCK edges may follow the len stored frames.
+	 * Send_DMA in TXRX can discard RX through SPI IRQ if RX DMA is absent.
 	 * minc=DISABLE repeats the first source frame and cleans only that source frame.
 	 * F7 cacheable RX allocations own full 32-byte lines. CPU does not access RX
 	 * or change TX before Process() finishes. TX/RX overlapping buffer ownership
@@ -513,7 +514,7 @@ private:
 	static constexpr uint32_t DMA_TRANSFER_IRQ_MASK = DMA_ERROR_IRQ_MASK
 		| static_cast<uint32_t>(DMA_Sx::IRQ::TC);
 
-	PIN* _active_ss = &_ss; ///< Current software CS; constructor SS while idle.
+	PIN* _active_ss = nullptr; ///< Valid software CS, or null for hardware NSS / no CS.
 	const uint8_t* _tx_data = nullptr;
 	uint8_t* _rx_data = nullptr;
 	uint16_t _capacity = 0;
@@ -566,27 +567,23 @@ private:
 	void DrainRx(uint32_t& sr, uint32_t& remaining);
 	uint32_t ReadErrors(uint32_t& sr, uint32_t& remaining);
 	void StopTransfer();
+	void ResetPeripheral();
 	SysInitStatus ApplySettings(uint32_t cr1, uint32_t cr2, bool half_word);
 	SysInitStatus SetUpDMA();
-	void Finish(SysStatus result, uint32_t errors = 0);
 	// Start requires OK: SPI/requests are stopped, errors and pending DMA are zero.
 	// Only buffers, counters and per-packet state need preparation.
 	inline void PrepareTransfer(const void* tx, void* rx, uint32_t len, Mode mode, PIN* ss) {
-		_active_ss = ss ? ss : &_ss;
+		// SetUp/Process already selected the default software CS.
+		if (ss) _active_ss = nss_ctrl == NSS_ctrl::Software && ss->IsValid() ? ss : nullptr;
 		_tx_data = static_cast<const uint8_t*>(tx);
 		_rx_data = static_cast<uint8_t*>(rx);
 		_capacity = static_cast<uint16_t>(len);
-		_tx_remaining = _direction == Direction::RX && Master_slave == Master_sel::Slave ? 0 : _capacity;
+		_tx_remaining = mode == Mode::Dma && !tx ? 0 : _capacity;
 		_rx_remaining = _direction == Direction::TX ? 0 : _capacity;
 		_truncated = false;
 		_nss_ended = false;
 		_mode = mode;
 		_status = SysStatus::Busy;
-	}
-	// Request gates are set by the IRQ/DMA path; polling needs none.
-	inline void EnableTransfer() {
-		SlaveSelect(ENABLE);
-		SPI_SET_BIT(SPIx->CR1, SPI_CR1_SPE);
 	}
 	SysStatus StartPolling(const void* tx, void* rx, uint32_t len, uint32_t timeout, PIN* ss);
 	SysStatus StartIRQ(const void* tx, void* rx, uint32_t len, PIN* ss);
@@ -604,7 +601,7 @@ protected:
 	 * @name Operational callbacks
 	 * IRQ callbacks run in SPI/DMA IRQ. The default implementations move data or
 	 * record DMA completion. Overrides call the base to retain that processing.
-	 * OnRxByte/OnRxWord can also run in blocking calls or final FIFO drain.
+	 * OnRxByte/OnRxWord can also run in the final FIFO drain for async transfers.
 	 * Never change registry/attachment from callbacks; no internal locks exist.
 	 */
 	virtual void OnTxEmpty();

@@ -21,10 +21,13 @@
  * Inputs and gains must be finite; dt is positive, ki_saturation/e_deadband nonnegative.
  * Input variables must outlive the controller. The application supplies valid
  * pointers and serializes signal updates, parameter changes, u(), Reset() and reads.
- * Output saturation, derivative filtering and automatic timing are not provided.
+ * set_output_limits() optionally clamps u() and prevents outward integral growth.
+ * Derivative filtering and automatic timing are not provided.
  */
 #ifndef PID_HPP_
 #define PID_HPP_
+
+#include <float.h>
 
 /** @brief PID with adjustable gains/limits/interval and fixed input bindings. */
 class PID
@@ -73,13 +76,33 @@ public:
 	 * @brief Read inputs, advance one sample and return P + I + D.
 	 * Error is target-data. Integral uses trapezoids and is limited so that
 	 * |ki*I| <= ki_saturation. ki==0 holds I. In the dead zone I is held, D is zero
-	 * and the previous error is refreshed. No output saturation is applied.
+	 * and the previous error is refreshed. Compute P+I+D once with the updated I.
+	 * If the result exceeds a limit, return that limit and roll back only an I step
+	 * that drove the output farther out. Keep reverse steps and exact limit hits.
+	 * After rollback i_term() reports the retained contribution for the next sample.
 	 * dt==0 returns zero without reading inputs or changing the state.
 	 */
 	float u();
 
 	/**
-	 * @brief Clear integral, derivative and previous error; preserve parameters.
+	 * @brief Configure inclusive limits for u() and stop outward integral growth.
+	 * Limits use the same units as P+I+D, before any application-added bias.
+	 * The caller supplies finite output_min <= output_max and serializes changes.
+	 * The setter preserves calculation state; limits apply on the next u() call.
+	 * Defaults are -FLT_MAX..FLT_MAX. Reset/set_parameters preserve these limits.
+	 * Limits are separate from Parameters and must be reapplied during setup.
+	 * @code
+	 * controller.set_output_limits(-1.0f, 4.0f); // Once, for a 0..5 V DAC with +1 V bias.
+	 * float dac_voltage = 1.0f + controller.u();
+	 * @endcode
+	 */
+	inline void set_output_limits(float output_min, float output_max) {
+		_output_min = output_min;
+		_output_max = output_max;
+	}
+
+	/**
+	 * @brief Clear integral, derivative and previous error; preserve parameters/output limits.
 	 * All term getters return zero afterwards. The next sample uses zero as
 	 * its previous error, so a nonzero error can cause a derivative transient.
 	 * Does not read or modify target/data and does not compute an output.
@@ -122,6 +145,8 @@ private:
 	float _integral = 0.0f;
 	float _previous_error = 0.0f;
 	float _derivative = 0.0f;
+	float _output_min = -FLT_MAX;
+	float _output_max = FLT_MAX;
 
 	// Apply the final ki and limit together, without intermediate clamping.
 	inline void ClampIntegral() {
